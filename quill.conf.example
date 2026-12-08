@@ -62,3 +62,7 @@ theme = none                      # e.g. themes/naysayer.theme
 # positions when launched with no file arguments. Saved on exit.
 session_restore = true
 session_file = ~/.config/mu/session
+
+# Auto-save buffer changes when leaving Insert mode or switching buffers.
+auto_save_on_mode_change = true
+auto_save_on_buffer_switch = true

@@ -89,7 +89,7 @@ static void feed(const char* s)
             key(GLFW_KEY_ESCAPE, 0);
             continue;
         }
-        if (m.mode == QMODE_INSERT)
+        if (m.mode == QMODE_INSERT || modal_wants_char(&m))
         {
             ch((unsigned char)c);
             continue;
@@ -117,6 +117,31 @@ int main(void)
     setup("alpha beta gamma\nalpha beta\n");
     feed("yyP");
     text_is("alpha beta gamma\nalpha beta gamma\nalpha beta\n");
+    assert(m.reg_linewise[(uint32_t)'"'] == true);
+    assert(strcmp(m.reg_data[(uint32_t)'"'], "alpha beta gamma\n") == 0);
+
+    /* Linewise yy on last line without newline should still end in newline */
+    setup("single line without newline");
+    feed("yy");
+    assert(m.reg_linewise[(uint32_t)'"'] == true);
+    assert(strcmp(m.reg_data[(uint32_t)'"'], "single line without newline\n") == 0);
+
+    /* Explicit + and * register yank and paste */
+    setup("reg plus test\n");
+    feed("\"+yy");
+    assert(m.reg_linewise[(uint32_t)'+'] == true);
+    assert(strcmp(m.reg_data[(uint32_t)'+'], "reg plus test\n") == 0);
+    assert(strcmp(m.reg_data[(uint32_t)'"'], "reg plus test\n") == 0);
+    feed("\"+p");
+    text_is("reg plus test\nreg plus test\n");
+
+    setup("reg star test\n");
+    feed("\"*yy");
+    assert(m.reg_linewise[(uint32_t)'*'] == true);
+    assert(strcmp(m.reg_data[(uint32_t)'*'], "reg star test\n") == 0);
+    assert(strcmp(m.reg_data[(uint32_t)'"'], "reg star test\n") == 0);
+    feed("\"*p");
+    text_is("reg star test\nreg star test\n");
 
     setup("alpha beta gamma\n");
     feed("dw");
@@ -206,6 +231,62 @@ int main(void)
     now += 10u;
     assert(modal_printable(&m, &d, &ss, 0x00E9u, now)); /* non-ASCII insert */
     text_is("x\xc3\xa9" "abc\n");
+
+    /* Auto-save on returning to Normal mode */
+    {
+        const char* tmp = "build/test_autosave.txt";
+        FILE* tf = fopen(tmp, "w");
+        assert(tf);
+        fputs("initial\n", tf);
+        fclose(tf);
+
+        setup("initial\n");
+        snprintf(d.path, sizeof d.path, "%s", tmp);
+        m.auto_save_on_mode_change = true;
+
+        /* 1. Leaving Insert mode via Escape */
+        feed("i");
+        assert(m.mode == QMODE_INSERT);
+        feed("a");
+        assert(d.dirty);
+        feed("\x1b");
+        assert(m.mode == QMODE_NORMAL);
+        assert(!d.dirty);
+        text_is("ainitial\n");
+
+        /* Verify file on disk updated */
+        {
+            char disk_buf[32] = {0};
+            tf = fopen(tmp, "r");
+            assert(tf);
+            assert(fgets(disk_buf, sizeof disk_buf, tf));
+            fclose(tf);
+            assert(strcmp(disk_buf, "ainitial\n") == 0);
+        }
+
+        /* 2. Leaving Visual mode with an edit (x) */
+        ss_single(&ss, 0u);
+        feed("v");
+        assert(m.mode == QMODE_VISUAL);
+        feed("x");
+        assert(m.mode == QMODE_NORMAL);
+        assert(!d.dirty);
+        text_is("initial\n");
+
+        /* 3. Toggling Visual mode off (v while in visual) */
+        feed("v");
+        assert(m.mode == QMODE_VISUAL);
+        feed("v");
+        assert(m.mode == QMODE_NORMAL);
+
+        /* 4. Normal mode edits auto-save */
+        feed("x");
+        assert(m.mode == QMODE_NORMAL);
+        assert(!d.dirty);
+        text_is("nitial\n");
+
+        unlink(tmp);
+    }
 
     doc_destroy(&d);
     puts("test_modal: PASS");

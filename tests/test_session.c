@@ -81,6 +81,25 @@ int main(void)
     assert(d->anchor == d->q.text_len);
     bm_destroy(&bm);
 
+    /* bm_touch_recent does not overflow when exceeding QUILL_MAX_BUFFERS */
+    bm_init(&bm);
+    for (uint32_t i = 0u; i < QUILL_MAX_BUFFERS + 10u; ++i)
+    {
+        char tmp_path[64];
+        snprintf(tmp_path, sizeof tmp_path, "build/recent_test_%u.txt", i);
+        bm_touch_recent(&bm, tmp_path);
+    }
+    assert(bm.nrecent == QUILL_MAX_BUFFERS);
+    bm_destroy(&bm);
+
+    /* bm_open on non-existent file sets path and attaches syntax */
+    bm_init(&bm);
+    d = bm_open(&bm, "build/non_existent_file.c");
+    assert(d);
+    assert(strcmp(d->path, "build/non_existent_file.c") == 0);
+    assert(d->syntax != NULL);
+    bm_destroy(&bm);
+
     unlink(F1);
     unlink(SESS);
     puts("test_session: PASS");

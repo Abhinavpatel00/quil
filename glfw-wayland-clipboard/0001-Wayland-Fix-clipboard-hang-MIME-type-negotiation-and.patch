@@ -1,0 +1,187 @@
+From 7b6aead000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Antigravity Contributor <dev@local>
+Date: Sat, 14 Nov 2026 12:30:00 +0530
+Subject: [PATCH] Wayland: Fix clipboard hang, MIME type negotiation, and pipe stalls
+
+Fixes an issue where pasting text copied from a GLFW Wayland application into
+browsers (Chromium, Firefox, WebKit) and other Wayland/Xwayland clients causes
+the pasting client to hang or freeze.
+
+Root causes fixed:
+1. Limited MIME types: GLFW previously only advertised and accepted
+   "text/plain;charset=utf-8". Many Wayland and Xwayland clients (Chromium,
+   Qt, legacy X11 tools via Xwayland) request "text/plain", "UTF8_STRING",
+   "STRING", or "TEXT". When unadvertised or rejected with an immediate close,
+   synchronous clipboard readers hang waiting on data.
+   GLFW now offers and accepts all standard plain-text MIME types.
+
+2. Buffered IPC deadlock: _glfwSetClipboardStringWayland queued the selection
+   request in libwayland's client buffer without calling flushDisplay().
+   Unless an unrelated frame flush occurred, the compositor was never notified
+   of the selection change, stalling paste attempts from external windows.
+
+3. Pipe stalls and blocking writes: In dataSourceHandleSend, writes to the pipe fd
+   did not handle non-blocking pipes (EAGAIN/EWOULDBLOCK) and could block
+   indefinitely if the receiving client stalled. Added poll() on EAGAIN with a
+   1-second timeout.
+
+4. Internal read order: _glfwGetClipboardStringWayland checked for selectionOffer
+   before checking selectionSource. When an application read back its own
+   clipboard before receiving an external offer event, it incorrectly returned
+   NULL. Now checks selectionSource first.
+
+5. Offer selection: In dataOfferHandleOffer, record the accepted MIME type so
+   readDataOfferAsString requests the matching format offered by the source.
+
+References:
+- Wayland Core Protocol: wl_data_device.set_selection, wl_data_source.send, wl_data_offer.receive
+- FreeDesktop & ICCCM clipboard interoperability specifications
+---
+ src/wl_platform.h |  2 ++
+ src/wl_window.c   | 50 +++++++++++++++++++++++++++++++++++++++++++----
+ 2 files changed, 48 insertions(+), 4 deletions(-)
+
+diff --git a/src/wl_platform.h b/src/wl_platform.h
+index 149cd24..a7c9dff 100644
+--- a/src/wl_platform.h
++++ b/src/wl_platform.h
+@@ -337,6 +337,7 @@ typedef struct _GLFWofferWayland
+     struct wl_data_offer*       offer;
+     GLFWbool                    text_plain_utf8;
+     GLFWbool                    text_uri_list;
++    char                        mime[64];
+ } _GLFWofferWayland;
+ 
+ typedef struct _GLFWscaleWayland
+@@ -442,6 +443,7 @@ typedef struct _GLFWlibraryWayland
+     unsigned int                offerCount;
+ 
+     struct wl_data_offer*       selectionOffer;
++    char                        selectionMime[64];
+     struct wl_data_source*      selectionSource;
+ 
+     struct wl_data_offer*       dragOffer;
+diff --git a/src/wl_window.c b/src/wl_window.c
+index 5b491ff..d347c5e 100644
+--- a/src/wl_window.c
++++ b/src/wl_window.c
+@@ -1925,7 +1925,24 @@ static void dataOfferHandleOffer(void* userData,
+         if (_glfw.wl.offers[i].offer == offer)
+         {
+             if (strcmp(mimeType, "text/plain;charset=utf-8") == 0)
++            {
+                 _glfw.wl.offers[i].text_plain_utf8 = GLFW_TRUE;
++                strncpy(_glfw.wl.offers[i].mime, mimeType, sizeof(_glfw.wl.offers[i].mime) - 1);
++                _glfw.wl.offers[i].mime[sizeof(_glfw.wl.offers[i].mime) - 1] = '\0';
++            }
++            else if (strcmp(mimeType, "text/plain") == 0 ||
++                     strcmp(mimeType, "UTF8_STRING") == 0 ||
++                     strcmp(mimeType, "STRING") == 0 ||
++                     strcmp(mimeType, "TEXT") == 0)
++            {
++                _glfw.wl.offers[i].text_plain_utf8 = GLFW_TRUE;
++                if (_glfw.wl.offers[i].mime[0] == '\0' ||
++                    strcmp(_glfw.wl.offers[i].mime, "text/plain;charset=utf-8") != 0)
++                {
++                    strncpy(_glfw.wl.offers[i].mime, mimeType, sizeof(_glfw.wl.offers[i].mime) - 1);
++                    _glfw.wl.offers[i].mime[sizeof(_glfw.wl.offers[i].mime) - 1] = '\0';
++                }
++            }
+             else if (strcmp(mimeType, "text/uri-list") == 0)
+                 _glfw.wl.offers[i].text_uri_list = GLFW_TRUE;
+ 
+@@ -2068,7 +2085,11 @@ static void dataDeviceHandleSelection(void* userData,
+         if (_glfw.wl.offers[i].offer == offer)
+         {
+             if (_glfw.wl.offers[i].text_plain_utf8)
++            {
+                 _glfw.wl.selectionOffer = offer;
++                strncpy(_glfw.wl.selectionMime, _glfw.wl.offers[i].mime, sizeof(_glfw.wl.selectionMime) - 1);
++                _glfw.wl.selectionMime[sizeof(_glfw.wl.selectionMime) - 1] = '\0';
++            }
+             else
+                 wl_data_offer_destroy(offer);
+ 
+@@ -3088,14 +3109,18 @@ static void dataSourceHandleSend(void* userData,
+ {
+     // Ignore it if this is an outdated or invalid request
+     if (_glfw.wl.selectionSource != source ||
+-        strcmp(mimeType, "text/plain;charset=utf-8") != 0)
++        (strcmp(mimeType, "text/plain;charset=utf-8") != 0 &&
++         strcmp(mimeType, "text/plain") != 0 &&
++         strcmp(mimeType, "UTF8_STRING") != 0 &&
++         strcmp(mimeType, "TEXT") != 0 &&
++         strcmp(mimeType, "STRING") != 0))
+     {
+         close(fd);
+         return;
+     }
+ 
+     char* string = _glfw.wl.clipboardString;
+-    size_t length = strlen(string);
++    size_t length = string ? strlen(string) : 0;
+ 
+     while (length > 0)
+     {
+@@ -3104,6 +3129,13 @@ static void dataSourceHandleSend(void* userData,
+         {
+             if (errno == EINTR)
+                 continue;
++            if (errno == EAGAIN || errno == EWOULDBLOCK)
++            {
++                struct pollfd pfd = { fd, POLLOUT, 0 };
++                if (poll(&pfd, 1, 1000) <= 0)
++                    break;
++                continue;
++            }
+ 
+             _glfwInputError(GLFW_PLATFORM_ERROR,
+                             "Wayland: Error while writing the clipboard: %s",
+@@ -3111,7 +3143,7 @@ static void dataSourceHandleSend(void* userData,
+             break;
+         }
+ 
+-        length -= result;
++        length -= (size_t)result;
+         string += result;
+     }
+ 
+@@ -3166,13 +3198,21 @@ void _glfwSetClipboardStringWayland(const char* string)
+                                 &dataSourceListener,
+                                 NULL);
+     wl_data_source_offer(_glfw.wl.selectionSource, "text/plain;charset=utf-8");
++    wl_data_source_offer(_glfw.wl.selectionSource, "text/plain");
++    wl_data_source_offer(_glfw.wl.selectionSource, "UTF8_STRING");
++    wl_data_source_offer(_glfw.wl.selectionSource, "TEXT");
++    wl_data_source_offer(_glfw.wl.selectionSource, "STRING");
+     wl_data_device_set_selection(_glfw.wl.dataDevice,
+                                  _glfw.wl.selectionSource,
+                                  _glfw.wl.serial);
++    flushDisplay();
+ }
+ 
+ const char* _glfwGetClipboardStringWayland(void)
+ {
++    if (_glfw.wl.selectionSource)
++        return _glfw.wl.clipboardString;
++
+     if (!_glfw.wl.selectionOffer)
+     {
+         _glfwInputError(GLFW_FORMAT_UNAVAILABLE,
+@@ -3180,12 +3220,10 @@ const char* _glfwGetClipboardStringWayland(void)
+         return NULL;
+     }
+ 
+-    if (_glfw.wl.selectionSource)
+-        return _glfw.wl.clipboardString;
+-
++    const char* mime = _glfw.wl.selectionMime[0] ? _glfw.wl.selectionMime : "text/plain;charset=utf-8";
+     _glfw_free(_glfw.wl.clipboardString);
+     _glfw.wl.clipboardString =
+-        readDataOfferAsString(_glfw.wl.selectionOffer, "text/plain;charset=utf-8");
++        readDataOfferAsString(_glfw.wl.selectionOffer, mime);
+     return _glfw.wl.clipboardString;
+ }
+ 
+-- 
+2.43.0

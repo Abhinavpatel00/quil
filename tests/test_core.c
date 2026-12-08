@@ -53,6 +53,27 @@ int main(void)
         doc_destroy(&e);
     }
 
+    /* large file (> 1 MiB) loading test */
+    {
+        const char* large_path = "build/test_large_file.txt";
+        FILE* lf = fopen(large_path, "wb");
+        assert(lf);
+        char chunk[4096];
+        memset(chunk, 'a', sizeof chunk - 1);
+        chunk[sizeof chunk - 1] = '\n';
+        for (int i = 0; i < 384; ++i)
+            assert(fwrite(chunk, 1, sizeof chunk, lf) == sizeof chunk);
+        fclose(lf);
+
+        Document e;
+        /* Even if initialized with 0, doc_load_file dynamically ensures sufficient capacity */
+        assert(doc_init(&e, 0));
+        assert(doc_load_file(&e, large_path));
+        assert(e.q.text_len == 384 * 4096);
+        assert(e.q.nlines == 385);
+        doc_destroy(&e);
+    }
+
     /* view API smoke through editor buffer */
     {
         mu_quill_view v;

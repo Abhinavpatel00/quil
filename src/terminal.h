@@ -48,6 +48,10 @@ char* terminal_selection_text(const Terminal* t);
 /* Scroll the viewport through the scrollback ring: positive = up (into
  * history), negative = down (toward live). Clamped to available history. */
 void terminal_scroll(Terminal* t, int lines);
+/* Handle mouse wheel or touchpad scroll event. Dispatches to mouse reporting or
+ * arrow keys if the alternate screen is active; otherwise scrolls history. */
+void terminal_scroll_wheel(Terminal* t, int lines);
+bool terminal_is_altscreen(const Terminal* t);
 
 /* Render the grid (or a scrollback window) into dl over the pixel rect. */
 void terminal_render(Terminal* t, FontSystem* fs, DrawList* dl,

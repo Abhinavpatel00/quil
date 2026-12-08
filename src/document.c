@@ -4,6 +4,8 @@
 bool doc_init(Document* d, size_t reserve_bytes)
 {
     memset(d, 0, sizeof *d);
+    if (reserve_bytes == 0u)
+        reserve_bytes = 64u << 20;
     if (!mu_quill_init(&d->q, reserve_bytes))
         return false;
     if (!mu_vm_arena_init(&d->payload, 64u << 20, 64u << 10))
@@ -11,8 +13,8 @@ bool doc_init(Document* d, size_t reserve_bytes)
         mu_quill_destroy(&d->q);
         return false;
     }
-    mu_small_vec_init_growable(&d->undo, d->undo_inline, 64u, sizeof(UndoOp));
-    mu_small_vec_init_growable(&d->redo, d->redo_inline, 64u, sizeof(UndoOp));
+    mu_small_vec_init_static(&d->undo, sizeof(UndoOp), 64u, d->undo_inline);
+    mu_small_vec_init_static(&d->redo, sizeof(UndoOp), 64u, d->redo_inline);
     d->syntax = NULL;
     return true;
 }
@@ -66,6 +68,19 @@ bool doc_load_file(Document* d, const char* path)
     n = ftell(f);
     fseek(f, 0, SEEK_SET);
     if (n < 0) { fclose(f); return false; }
+    {
+        size_t reserved = d->q.arena.region.base ? d->q.arena.region.reserved : d->q.fb_size;
+        if ((size_t)n + (4u << 20) > reserved)
+        {
+            size_t new_reserve = (size_t)n + (64u << 20);
+            mu_quill_destroy(&d->q);
+            if (!mu_quill_init(&d->q, new_reserve))
+            {
+                fclose(f);
+                return false;
+            }
+        }
+    }
     buf = (char*)MU_MALLOC((size_t)n + 1u);
     if (!buf) { fclose(f); return false; }
     if (fread(buf, 1u, (size_t)n, f) != (size_t)n)
@@ -105,7 +120,8 @@ bool doc_save_file(Document* d, const char* path)
         off += n;
     }
     if (fclose(f) != 0) return false;
-    snprintf(d->path, sizeof d->path, "%s", p);
+    if (path && path[0] && path != d->path)
+        snprintf(d->path, sizeof d->path, "%s", path);
     d->dirty = false;
     return true;
 }
@@ -401,7 +417,7 @@ bool doc_undo(Document* d)
         n = mu_small_vec_count(&d->undo);
         memcpy(&op, mu_small_vec_at(&d->undo, n - 1u), sizeof op);
         if (op.group != group) break;
-        mu_small_vec_pop(&d->undo);
+        mu_small_vec_pop(&d->undo, NULL);
         if (!apply_inverse(d, &op, true))
             return false;
         mu_small_vec_push(&d->redo, &op);
@@ -422,7 +438,7 @@ bool doc_redo(Document* d)
         n = mu_small_vec_count(&d->redo);
         memcpy(&op, mu_small_vec_at(&d->redo, n - 1u), sizeof op);
         if (op.group != group) break;
-        mu_small_vec_pop(&d->redo);
+        mu_small_vec_pop(&d->redo, NULL);
         if (!apply_inverse(d, &op, false))
             return false;
         mu_small_vec_push(&d->undo, &op);

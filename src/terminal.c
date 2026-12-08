@@ -52,6 +52,8 @@ struct Terminal
     uint32_t     scroll_offset; /* 0 = live; >0 = lines scrolled into history */
     uint32_t     sel_anchor, sel_cursor; /* inclusive viewport cells: row*cols+col */
     bool         selection_active;
+    bool         altscreen;
+    int          mouse;
 
     int          cursor_row, cursor_col;
     bool         cursor_visible;
@@ -135,6 +137,16 @@ static int cb_settermprop(VTermProp prop, VTermValue* val, void* user)
     {
         t->cursor_visible = val->boolean != 0;
         t->damaged = true;
+    }
+    else if (prop == VTERM_PROP_ALTSCREEN)
+    {
+        t->altscreen = val->boolean != 0;
+        if (t->altscreen) t->scroll_offset = 0u;
+        t->damaged = true;
+    }
+    else if (prop == VTERM_PROP_MOUSE)
+    {
+        t->mouse = val->number;
     }
     return 1;
 }
@@ -345,10 +357,41 @@ void terminal_resize(Terminal* t, uint32_t cols, uint32_t rows)
     if (cols > TERM_MAX_COLS) cols = TERM_MAX_COLS;
     if (rows > TERM_MAX_ROWS) rows = TERM_MAX_ROWS;
     if (cols == t->cols && rows == t->rows) return;
-    t->cols = cols; t->rows = rows;
+
+    if (cols != t->cols)
+    {
+        TermCell* new_sb = (TermCell*)MU_CALLOC((size_t)TERM_SCROLLBACK * cols, sizeof *new_sb);
+        if (new_sb)
+        {
+            if (t->scrollback && t->sb_count > 0u)
+            {
+                uint32_t k;
+                uint32_t copy_cols = cols < t->cols ? cols : t->cols;
+                for (k = 0u; k < t->sb_count; ++k)
+                {
+                    uint32_t old_idx = (t->sb_head + TERM_SCROLLBACK - t->sb_count + k) % TERM_SCROLLBACK;
+                    const TermCell* src = t->scrollback + (size_t)old_idx * t->cols;
+                    TermCell* dst = new_sb + (size_t)k * cols;
+                    memcpy(dst, src, copy_cols * sizeof(TermCell));
+                }
+                t->sb_head = t->sb_count % TERM_SCROLLBACK;
+            }
+            else
+            {
+                t->sb_head = 0u;
+                t->sb_count = 0u;
+            }
+            MU_FREE(t->scrollback);
+            t->scrollback = new_sb;
+        }
+    }
+    MU_FREE(t->grid);
+    t->grid = (TermCell*)MU_CALLOC((size_t)rows * cols, sizeof *t->grid);
+    t->cols = cols;
+    t->rows = rows;
     t->selection_active = false;
+    if (t->scroll_offset > t->sb_count) t->scroll_offset = t->sb_count;
     vterm_set_size(t->vt, (int)rows, (int)cols);
-    alloc_grid(t);
     if (t->master_fd >= 0)
     {
         ws.ws_row = (unsigned short)rows;
@@ -407,6 +450,7 @@ bool terminal_poll(Terminal* t)
 void terminal_send_char(Terminal* t, uint32_t codepoint)
 {
     if (!t || t->exited) return;
+    if (t->scroll_offset > 0u) t->scroll_offset = 0u;
     vterm_keyboard_unichar(t->vt, codepoint, VTERM_MOD_NONE);
 }
 
@@ -484,6 +528,7 @@ void terminal_send_key(Terminal* t, int glfw_key, int glfw_mods)
     VTermModifier mod = VTERM_MOD_NONE;
     VTermKey key;
     if (!t || t->exited) return;
+    if (t->scroll_offset > 0u) t->scroll_offset = 0u;
     if (glfw_mods & GLFW_MOD_SHIFT)   mod |= VTERM_MOD_SHIFT;
     if (glfw_mods & GLFW_MOD_CONTROL) mod |= VTERM_MOD_CTRL;
     if (glfw_mods & GLFW_MOD_ALT)     mod |= VTERM_MOD_ALT;
@@ -554,6 +599,37 @@ void terminal_scroll(Terminal* t, int lines)
         uint32_t n = (uint32_t)(-lines);
         t->scroll_offset = n > t->scroll_offset ? 0u : t->scroll_offset - n;
     }
+}
+
+void terminal_scroll_wheel(Terminal* t, int lines)
+{
+    if (!t || lines == 0) return;
+    if (t->mouse != VTERM_PROP_MOUSE_NONE)
+    {
+        int btn = lines > 0 ? 4 : 5;
+        int count = lines > 0 ? lines : -lines;
+        int i;
+        for (i = 0; i < count; ++i)
+        {
+            vterm_mouse_button(t->vt, btn, true, VTERM_MOD_NONE);
+        }
+        return;
+    }
+    if (t->altscreen)
+    {
+        VTermKey k = lines > 0 ? VTERM_KEY_UP : VTERM_KEY_DOWN;
+        int count = lines > 0 ? lines : -lines;
+        int i;
+        for (i = 0; i < count; ++i)
+            vterm_keyboard_key(t->vt, k, VTERM_MOD_NONE);
+        return;
+    }
+    terminal_scroll(t, lines);
+}
+
+bool terminal_is_altscreen(const Terminal* t)
+{
+    return t && t->altscreen;
 }
 
 /* ---- render ------------------------------------------------------------- */

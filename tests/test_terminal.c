@@ -111,6 +111,12 @@ int main(void)
     assert(!terminal_scrolled(t));
     assert(view_row_is(t, 4u, "GREENhi"));
 
+    /* Wheel scroll helper */
+    terminal_scroll_wheel(t, 3);
+    assert(terminal_scrolled(t));
+    terminal_scroll_wheel(t, -10);
+    assert(!terminal_scrolled(t));
+
     /* Render smoke: the grid produces glyphs and a background solid. */
     fs = font_create(16u, 1u);
     dl = (DrawList*)MU_CALLOC(1u, sizeof *dl);
@@ -121,9 +127,13 @@ int main(void)
     MU_FREE(dl);
     font_destroy(fs);
 
-    /* Resize updates the grid and the child's window size. */
+    /* Resize updates the grid and the child's window size while preserving scrollback. */
     terminal_resize(t, 10u, 3u);
     assert(terminal_cols(t) == 10u && terminal_rows(t) == 3u);
+    terminal_scroll(t, 5);
+    assert(terminal_scrolled(t));
+    terminal_scroll(t, -100);
+    assert(!terminal_scrolled(t));
 
     terminal_destroy(t);
     unlink(SCRIPT);

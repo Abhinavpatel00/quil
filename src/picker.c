@@ -183,7 +183,7 @@ static void walk_files(WalkCtx* ctx, const char* rel, uint32_t depth,
             else if (mode == 2)
             {
                 Document tmp;
-                if (doc_init(&tmp, 64u << 10) && doc_load_file(&tmp, full))
+                if (doc_init(&tmp, 64u << 20) && doc_load_file(&tmp, full))
                 {
                     QuillSymbol syms[256];
                     uint32_t ns = syntax_symbols(tmp.syntax, &tmp.q, syms, 256u), i;
@@ -387,7 +387,7 @@ void picker_open(Picker* p, PickerSource src)
     {
         static const char* cmds[] = {
             "Save", "Save and Quit", "Quit", "Toggle Line Numbers", "Dramatic Mode", "Zoom In", "Zoom Out",
-            "Find Files", "Buffers", "Live Grep", "Live Grep Word Under Cursor",
+            "Find Files", "Buffers", "Next Buffer", "Previous Buffer", "Close Buffer", "Live Grep", "Live Grep Word Under Cursor",
             "Document Symbols",
             "Project Symbols", "Recent Files", "Keymaps", "Help",
             "Cursor VFX: none", "Cursor VFX: railgun", "Cursor VFX: torpedo",
@@ -409,7 +409,7 @@ void picker_open(Picker* p, PickerSource src)
     else if (src == PSRC_KEYMAPS)
     {
         static const char* keys[] = {
-            "Space leader", "Space <Space>  recent (top 5)", "Space f  files",
+            "Space leader", "Space <Space>  recent (top 5)", "Space f  files", "Space b  buffers",
             "Space s w  grep word under cursor", "Space c  commands",
             "Space k  keymaps", "Space h  help",
             "Space t  terminal", "Space w  save", "Space q  quit",
@@ -469,6 +469,7 @@ void picker_open_query(Picker* p, PickerSource src, const char* query)
 
 void picker_close(Picker* p)
 {
+    if (!p) return;
     p->open = false;
     pthread_mutex_lock(&p->mu);
     p->generation++;
@@ -568,6 +569,14 @@ static const char* ex_alias(const char* q)
         return "Quit";
     if (strcmp(q, "wq") == 0 || strcmp(q, "x") == 0 || strcmp(q, "xit") == 0)
         return "Save and Quit";
+    if (strcmp(q, "b") == 0 || strcmp(q, "buffers") == 0 || strcmp(q, "ls") == 0)
+        return "Buffers";
+    if (strcmp(q, "bn") == 0 || strcmp(q, "bnext") == 0)
+        return "Next Buffer";
+    if (strcmp(q, "bp") == 0 || strcmp(q, "bprev") == 0 || strcmp(q, "bprevious") == 0)
+        return "Previous Buffer";
+    if (strcmp(q, "bd") == 0 || strcmp(q, "bdelete") == 0)
+        return "Close Buffer";
     return NULL;
 }
 

@@ -39,6 +39,7 @@ void config_defaults(MotionConfig* cfg)
     cfg->session_restore = true;
     snprintf(cfg->session_file, sizeof cfg->session_file, "%s", "~/.config/mu/session");
     cfg->auto_save_on_mode_change = true;
+    cfg->auto_save_on_buffer_switch = true;
 }
 
 static uint32_t parse_u32(const char* s)
@@ -122,6 +123,10 @@ const char* config_default_path(void)
         snprintf(path, sizeof path, "%s/mu/mu.conf", xdg_base);
         if (access(path, R_OK) == 0) return path;
         snprintf(path, sizeof path, "%s/mu/quill.conf", xdg_base);
+        if (access(path, R_OK) == 0) return path;
+        snprintf(path, sizeof path, "%s/quill/quill.conf", xdg_base);
+        if (access(path, R_OK) == 0) return path;
+        snprintf(path, sizeof path, "%s/quill/mu.conf", xdg_base);
         if (access(path, R_OK) == 0) return path;
     }
 
@@ -266,6 +271,7 @@ void config_load_file(MotionConfig* cfg, const char* path)
         else if (strcmp(k, "session_restore") == 0) cfg->session_restore = (strcmp(v, "true") == 0 || strcmp(v, "1") == 0);
         else if (strcmp(k, "session_file") == 0) snprintf(cfg->session_file, sizeof cfg->session_file, "%s", v);
         else if (strcmp(k, "auto_save_on_mode_change") == 0) cfg->auto_save_on_mode_change = (strcmp(v, "true") == 0 || strcmp(v, "1") == 0);
+        else if (strcmp(k, "auto_save_on_buffer_switch") == 0) cfg->auto_save_on_buffer_switch = (strcmp(v, "true") == 0 || strcmp(v, "1") == 0);
     }
     fclose(f);
 

@@ -66,6 +66,7 @@ typedef struct App
     bool          term_active;
     bool          term_esc_pending;  /* saw Ctrl-\, waiting for Ctrl-n to exit */
     bool          term_skip_char;    /* key callback handled/suppressed this char */
+    double        term_scroll_accum; /* fractional wheel/touchpad accumulator */
     char          root[1024];        /* picker root (folder given on the CLI) */
     bool          open_files_on_start; /* root was a directory: show the picker */
     /* Reusable clipboard buffer: copy/paste stage through here instead of
@@ -273,6 +274,11 @@ static void sync_after_edit(App* a)
     ss_sync_doc(&a->ss, a->doc);
     ensure_cursor_visible(a);
     note_edit(a);
+    if (a->modal.mode == QMODE_NORMAL && a->modal.auto_save_on_mode_change &&
+        a->doc && a->doc->dirty && a->doc->path[0])
+    {
+        doc_save_file(a->doc, NULL);
+    }
 }
 
 /* Flush the live scroll position into the active Document so it survives a
@@ -290,8 +296,21 @@ static void app_set_doc(App* a, Document* d)
     if (!d) return;
     if (d != a->doc)
     {
-        save_current_view(a);
+        if (a->doc)
+        {
+            if (a->modal.mode != QMODE_NORMAL)
+                modal_escape(&a->modal, a->doc, &a->ss);
+            save_current_view(a);
+            ss_sync_doc(&a->ss, a->doc);
+            if (a->cfg.auto_save_on_buffer_switch && a->doc->dirty && a->doc->path[0])
+                doc_save_file(a->doc, NULL);
+        }
         a->doc = d;
+        {
+            uint32_t i;
+            for (i = 0u; i < a->bm.count; ++i)
+                if (a->bm.docs[i] == d) { a->bm.current = i; break; }
+        }
         a->view_top = a->target_top = d->view_top;
         a->scroll_vel = 0.0f;
         a->target_x = a->view_x = a->params.scroll_x = d->scroll_x;
@@ -515,6 +534,41 @@ static void execute_command(App* a, const char* cmd)
         if (a->window) glfwSetWindowShouldClose(a->window, 1);
     }
     else if (strcmp(cmd, "Quit") == 0) { if (a->window) glfwSetWindowShouldClose(a->window, 1); }
+    else if (strcmp(cmd, "Next Buffer") == 0)
+    {
+        if (a->bm.count > 1u)
+        {
+            uint32_t next = (a->bm.current + 1u) % a->bm.count;
+            bm_switch(&a->bm, next);
+            app_set_doc(a, bm_current(&a->bm));
+        }
+    }
+    else if (strcmp(cmd, "Previous Buffer") == 0)
+    {
+        if (a->bm.count > 1u)
+        {
+            uint32_t prev = (a->bm.current + a->bm.count - 1u) % a->bm.count;
+            bm_switch(&a->bm, prev);
+            app_set_doc(a, bm_current(&a->bm));
+        }
+    }
+    else if (strcmp(cmd, "Close Buffer") == 0)
+    {
+        if (a->bm.count > 0u)
+        {
+            uint32_t cur = a->bm.current;
+            if (a->modal.mode != QMODE_NORMAL && a->doc)
+                modal_escape(&a->modal, a->doc, &a->ss);
+            if (a->cfg.auto_save_on_buffer_switch && a->doc && a->doc->dirty && a->doc->path[0])
+                doc_save_file(a->doc, NULL);
+            bm_close(&a->bm, cur);
+            a->doc = NULL;
+            if (a->bm.count > 0u)
+                app_set_doc(a, bm_current(&a->bm));
+            else
+                app_set_doc(a, bm_open(&a->bm, NULL));
+        }
+    }
     else if (strcmp(cmd, "Toggle Line Numbers") == 0) a->params.line_numbers = !a->params.line_numbers;
     else if (strcmp(cmd, "Dramatic Mode") == 0)
     {
@@ -860,11 +914,14 @@ static bool copy_selection_to_clipboard(App* a, bool cut)
 
 static bool paste_clipboard(App* a)
 {
-    int len;
-    if (!a->window) return false;
-    len = clipboard_get(a, a->window);
-    if (len < 0) return false;
-    if (!ss_replace_all(&a->ss, a->doc, a->clipboard_buf, (uint32_t)len, app_now_ms()))
+    const char* s;
+    size_t len;
+    if (!a->window || !a->doc) return false;
+    s = glfwGetClipboardString(a->window);
+    if (!s) return false;
+    len = strlen(s);
+    if (len == 0u) return false;
+    if (!ss_replace_all(&a->ss, a->doc, s, (uint32_t)len, app_now_ms()))
         return false;
     sync_after_edit(a);
     a->redraw = true;
@@ -946,9 +1003,9 @@ static void app_on_key(App* a, int key, int scancode, int action, int mods)
             terminal_send_key(a->term, GLFW_KEY_BACKSLASH, GLFW_MOD_CONTROL);
         }
         if (ctrl && key == GLFW_KEY_BACKSLASH) { a->term_esc_pending = true; return; }
-        if (key == GLFW_KEY_PAGE_UP && (mods & GLFW_MOD_SHIFT))
+        if (key == GLFW_KEY_PAGE_UP && ((mods & GLFW_MOD_SHIFT) || !terminal_is_altscreen(a->term)))
         { terminal_scroll(a->term, (int)visible_rows(a)); a->redraw = true; return; }
-        if (key == GLFW_KEY_PAGE_DOWN && (mods & GLFW_MOD_SHIFT))
+        if (key == GLFW_KEY_PAGE_DOWN && ((mods & GLFW_MOD_SHIFT) || terminal_scrolled(a->term)))
         { terminal_scroll(a->term, -(int)visible_rows(a)); a->redraw = true; return; }
         /* Plain printable positions defer to the char callback (layout-aware).
          * Ctrl+Alt is AltGr on many layouts and must defer too: on Bépo, for
@@ -981,7 +1038,16 @@ static void app_on_key(App* a, int key, int scancode, int action, int mods)
     {
         switch (key)
         {
-        case GLFW_KEY_C: copy_selection_to_clipboard(a, false); return;
+        case GLFW_KEY_C:
+            if (a->modal.mode == QMODE_INSERT)
+            {
+                modal_escape(&a->modal, a->doc, &a->ss);
+                sync_after_edit(a);
+                a->redraw = true;
+                return;
+            }
+            copy_selection_to_clipboard(a, false);
+            return;
         case GLFW_KEY_X: copy_selection_to_clipboard(a, true); return;
         case GLFW_KEY_V: paste_clipboard(a); return;
         case GLFW_KEY_S: doc_save_file(a->doc, NULL); a->redraw = true; return;
@@ -1187,13 +1253,21 @@ static void cursor_callback(GLFWwindow* w, double x, double y)
 static void scroll_callback(GLFWwindow* w, double dx, double dy)
 {
     App* a = (App*)glfwGetWindowUserPointer(w);
-    int lines = (int)(-dy * 3.0);
     if (a->term_active && a->term)
     {
-        if (lines != 0) terminal_scroll(a->term, -lines);
-        a->redraw = true;
+        /* Accumulate fractional scroll wheel / touchpad delta.
+         * dy > 0 is scroll up (into history). 3 lines per standard wheel tick. */
+        a->term_scroll_accum += dy * 3.0;
+        int lines = (int)a->term_scroll_accum;
+        if (lines != 0)
+        {
+            a->term_scroll_accum -= (double)lines;
+            terminal_scroll_wheel(a->term, lines);
+            a->redraw = true;
+        }
         return;
     }
+    int lines = (int)(-dy * 3.0);
     if (lines != 0)
         set_target_top(a, a->target_top + (float)lines);
     if (dx != 0.0)
@@ -1765,6 +1839,16 @@ int main(int argc, char** argv)
         {
             render_app(&a);
             a.redraw = a.animating || a.blink_active;
+        }
+    }
+
+    if (a.cfg.auto_save_on_buffer_switch || a.cfg.auto_save_on_mode_change)
+    {
+        uint32_t i;
+        for (i = 0u; i < a.bm.count; ++i)
+        {
+            if (a.bm.docs[i] && a.bm.docs[i]->dirty && a.bm.docs[i]->path[0])
+                doc_save_file(a.bm.docs[i], NULL);
         }
     }
 

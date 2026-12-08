@@ -477,15 +477,12 @@ static bool textobj_range(Document* d, uint32_t off, int obj, bool around,
 static void reg_set(ModalState* m, int reg, const char* text, uint32_t len, bool linewise)
 {
     uint32_t idx = (uint32_t)reg;
-    if (reg == '+' || reg == '*')
-    {
-        if (m->window) glfwSetClipboardString(m->window, text);
-        return;
-    }
     /* The unnamed register mirrors the system clipboard so that yank/delete
      * (e.g. `yy`, `y` in Visual mode, `dd`, `x`) can be pasted into other
-     * applications -- on Wayland as well as on X11. */
-    if (reg == '"' && len > 0u && m->window) glfwSetClipboardString(m->window, text);
+     * applications -- on Wayland as well as on X11. Registers '+' and '*'
+     * also map to the system clipboard. */
+    if ((reg == '"' || reg == '+' || reg == '*') && m->window && text)
+        glfwSetClipboardString(m->window, text);
     if (idx >= QUILL_MAX_REGISTERS) return;
     if (len > QUILL_REG_CAP - 1u) len = QUILL_REG_CAP - 1u;
     memcpy(m->reg_data[idx], text, len);
@@ -505,7 +502,8 @@ static uint32_t reg_get(ModalState* m, int reg, char* out, uint32_t cap, bool* l
     uint32_t idx = (uint32_t)reg, len;
     /* The unnamed register mirrors the system clipboard on yank/delete, so a
      * bare p/P must read the clipboard too. Otherwise text copied in another
-     * application stays invisible to p until quill itself yanks something. */
+     * application stays invisible to p until quill itself yanks something.
+     * Registers '+' and '*' also read from the system clipboard. */
     if (reg == '+' || reg == '*' || reg == '"')
     {
         const char* s = m->window ? glfwGetClipboardString(m->window) : NULL;
@@ -518,21 +516,16 @@ static uint32_t reg_get(ModalState* m, int reg, char* out, uint32_t cap, bool* l
             if (linewise)
             {
                 /* Keep a linewise paste when the clipboard still holds exactly
-                 * what quill yanked/deleted (the unnamed register mirrors it).
+                 * what quill yanked/deleted (the matching or unnamed register mirrors it).
                  * Text put there by another application is pasted charwise. */
-                *linewise = reg == '"' && m->reg_linewise[unnamed] &&
-                            m->reg_len[unnamed] == len &&
-                            memcmp(m->reg_data[unnamed], out, len) == 0;
+                *linewise = (reg == '"' || reg == '+' || reg == '*') &&
+                            ((m->reg_linewise[idx] && m->reg_len[idx] == len && memcmp(m->reg_data[idx], out, len) == 0) ||
+                             (m->reg_linewise[unnamed] && m->reg_len[unnamed] == len && memcmp(m->reg_data[unnamed], out, len) == 0));
             }
             return len;
         }
-        if (reg == '+' || reg == '*')
-        {
-            if (linewise) *linewise = false;
-            return 0u;
-        }
         /* Clipboard empty/unavailable (e.g. headless tests): fall through to
-         * the local unnamed register so p still works. */
+         * the local register so p still works. */
     }
     if (idx >= QUILL_MAX_REGISTERS) return 0u;
     len = m->reg_len[idx];
@@ -630,8 +623,8 @@ void modal_escape(ModalState* m, Document* d, SelectionSet* ss)
         m->mode = QMODE_NORMAL;
         m->dot.recording_insert = false;
         ss_sync_doc(ss, d);
-        /* Auto-save on leaving Insert mode when enabled (config default: true). */
-        if (m->auto_save_on_mode_change && d->dirty && d->path[0])
+        /* Auto-save on returning to Normal mode when enabled (config default: true). */
+        if (m->auto_save_on_mode_change && d && d->dirty && d->path[0])
             doc_save_file(d, NULL);
         return;
     }
@@ -642,6 +635,8 @@ void modal_escape(ModalState* m, Document* d, SelectionSet* ss)
         for (i = 0u; i < ss->count; ++i)
             ss->c[i].anchor = ss->c[i].head;
         ss_sync_doc(ss, d);
+        if (m->auto_save_on_mode_change && d && d->dirty && d->path[0])
+            doc_save_file(d, NULL);
         return;
     }
     if (ss->count > 1u)
@@ -650,6 +645,8 @@ void modal_escape(ModalState* m, Document* d, SelectionSet* ss)
     m->pending = 0;
     m->count = 0u;
     ss_sync_doc(ss, d);
+    if (m->auto_save_on_mode_change && d && d->dirty && d->path[0])
+        doc_save_file(d, NULL);
 }
 
 static void set_ranges(SelectionSet* ss, const uint32_t* starts, const uint32_t* ends, uint32_t n)
@@ -679,6 +676,10 @@ static void yank_ranges(ModalState* m, Document* d, const uint32_t* starts,
         mu_quill_text(&d->q, starts[i], l, out + len);
         len += l;
     }
+    if (linewise && len > 0u && out[len - 1u] != '\n' && len + 1u < sizeof out)
+    {
+        out[len++] = '\n';
+    }
     out[len] = 0;
     reg_set(m, reg, out, len, linewise);
     if (reg != '0' && reg != '_')
@@ -702,6 +703,8 @@ static void delete_ranges(ModalState* m, Document* d, SelectionSet* ss,
         for (i = 0u; i < ss->count; ++i)
             ss->c[i].anchor = ss->c[i].head;
         ss_sync_doc(ss, d);
+        if (m->auto_save_on_mode_change && d && d->dirty && d->path[0])
+            doc_save_file(d, NULL);
     }
 }
 
@@ -839,6 +842,8 @@ static void execute_op(ModalState* m, Document* d, SelectionSet* ss,
         m->mode = QMODE_NORMAL;
         ss_sync_doc(ss, d);
         dot_keys(m, "y");
+        if (m->auto_save_on_mode_change && d && d->dirty && d->path[0])
+            doc_save_file(d, NULL);
     }
     else if (op == 'd' || op == 'c')
     {
@@ -865,17 +870,23 @@ static void execute_op(ModalState* m, Document* d, SelectionSet* ss,
         indent_ranges(d, ss, starts, ends, n, op == '<', now);
         m->mode = QMODE_NORMAL;
         dot_keys(m, op == '>' ? ">" : "<");
+        if (m->auto_save_on_mode_change && d && d->dirty && d->path[0])
+            doc_save_file(d, NULL);
     }
     else if (op == 'u' || op == 'U' || op == '~')
     {
         case_ranges(d, ss, starts, ends, n, op, now);
         m->mode = QMODE_NORMAL;
+        if (m->auto_save_on_mode_change && d && d->dirty && d->path[0])
+            doc_save_file(d, NULL);
     }
     else if (op == 'C')
     {
         comment_ranges(d, ss, starts, ends, n, now);
         m->mode = QMODE_NORMAL;
         dot_keys(m, "gc");
+        if (m->auto_save_on_mode_change && d && d->dirty && d->path[0])
+            doc_save_file(d, NULL);
     }
     m->op = 0;
     m->case_op = 0;
@@ -992,12 +1003,39 @@ static void simple_insert(ModalState* m, Document* d, SelectionSet* ss, int how,
 
 static void put_register(ModalState* m, Document* d, SelectionSet* ss, bool before, uint64_t now)
 {
-    char text[QUILL_REG_CAP];
+    char stack_buf[4096];
+    char* text = stack_buf;
+    bool heap = false;
     bool linewise = false;
-    uint32_t len = reg_get(m, m->reg ? m->reg : '"', text, sizeof text - 1u, &linewise);
+    int reg = m->reg ? m->reg : '"';
+    uint32_t len = 0u;
+
+    if ((reg == '+' || reg == '*' || reg == '"') && m->window)
+    {
+        const char* s = glfwGetClipboardString(m->window);
+        if (s && s[0])
+        {
+            size_t slen = strlen(s);
+            if (slen >= sizeof stack_buf)
+            {
+                text = (char*)MU_MALLOC(slen + 1u);
+                if (text) heap = true;
+                else text = stack_buf;
+            }
+            uint32_t cap = heap ? (uint32_t)slen : (uint32_t)(sizeof stack_buf - 1u);
+            len = reg_get(m, reg, text, cap, &linewise);
+        }
+    }
+    if (len == 0u)
+        len = reg_get(m, reg, text, (uint32_t)(sizeof stack_buf - 1u), &linewise);
+
     uint32_t i, offs[QUILL_MAX_CURSORS];
     text[len] = 0;
-    if (len == 0u) return;
+    if (len == 0u)
+    {
+        if (heap) MU_FREE(text);
+        return;
+    }
     doc_begin_group(d);
     for (i = ss->count; i > 0u; --i)
     {
@@ -1028,6 +1066,7 @@ static void put_register(ModalState* m, Document* d, SelectionSet* ss, bool befo
     ss_sync_doc(ss, d);
     m->reg = 0;
     dot_keys(m, before ? "P" : "p");
+    if (heap) MU_FREE(text);
 }
 
 static void replace_char(ModalState* m, Document* d, SelectionSet* ss, int ch, uint64_t now)
@@ -1049,6 +1088,8 @@ static void replace_char(ModalState* m, Document* d, SelectionSet* ss, int ch, u
     m->mode = QMODE_NORMAL;
     m->pending = 0;
     dot_keys(m, "r");
+    if (m->auto_save_on_mode_change && d && d->dirty && d->path[0])
+        doc_save_file(d, NULL);
 }
 
 static void join_lines(ModalState* m, Document* d, SelectionSet* ss, uint64_t now)
@@ -1394,6 +1435,7 @@ static bool modal_key_ch(ModalState* m, Document* d, SelectionSet* ss,
         m->pending = 0;
         if (ch == ' ') { m->request = QREQ_PICKER_RECENT; return true; } /* leader space -> recent (top five) */
         if (ch == 'f') { m->request = QREQ_PICKER_FILES; return true; }  /* leader f -> file picker */
+        if (ch == 'b') { m->request = QREQ_PICKER_BUFFERS; return true; }/* leader b -> buffers picker */
         if (ch == 's') { m->pending = 's'; return true; }               /* leader s -> search submenu */
         if (ch == 'm') { m->pending = 3; return true; }
         if (ch == 'c') { m->request = QREQ_PICKER_COMMANDS; return true; }
@@ -1655,11 +1697,20 @@ static bool modal_key_ch(ModalState* m, Document* d, SelectionSet* ss,
     {
         if (ctrl && key == GLFW_KEY_V)
         {
+            if (m->mode == QMODE_VISUAL_BLOCK) { modal_escape(m, d, ss); return true; }
             m->mode = QMODE_VISUAL_BLOCK;
             m->block_anchor = ss_primary(ss)->head;
         }
-        else if (ch == 'V') m->mode = QMODE_VISUAL_LINE;
-        else m->mode = QMODE_VISUAL;
+        else if (ch == 'V')
+        {
+            if (m->mode == QMODE_VISUAL_LINE) { modal_escape(m, d, ss); return true; }
+            m->mode = QMODE_VISUAL_LINE;
+        }
+        else
+        {
+            if (m->mode == QMODE_VISUAL) { modal_escape(m, d, ss); return true; }
+            m->mode = QMODE_VISUAL;
+        }
         for (i = 0u; i < ss->count; ++i) ss->c[i].anchor = ss->c[i].head;
         visual_update(m, d, ss);
         return true;
@@ -1811,4 +1862,5 @@ void modal_init(ModalState* m)
     memset(m, 0, sizeof *m);
     m->mode = QMODE_NORMAL;
     m->search_dir = 1;
+    m->auto_save_on_mode_change = true;
 }

@@ -8,6 +8,7 @@
 
 #include <assert.h>
 #include <unistd.h>
+#include <limits.h>
 
 static App A;
 
@@ -330,6 +331,92 @@ int main(void)
     app_on_char(&A, 'x');
     assert(A.modal.pending == 0);
     assert(A.picker == NULL || !A.picker->open);
+
+    /* 12. Leader b opens buffer picker. */
+    picker_close(A.picker);
+    reset();
+    app_on_char(&A, ' ');
+    assert(A.modal.pending == 1);
+    app_on_char(&A, 'b');
+    assert(A.modal.pending == 0);
+    assert(A.picker && A.picker->open && A.picker->source == PSRC_BUFFERS);
+    picker_close(A.picker);
+
+    /* 13. Auto-save on buffer switch:
+     *     Editing buffer 1, then switching to buffer 2 flushes changes to disk. */
+    reset();
+    const char* test_file1 = "build/test_switch_save1.txt";
+    const char* test_file2 = "build/test_switch_save2.txt";
+    {
+        FILE* f1 = fopen(test_file1, "wb");
+        assert(f1);
+        fputs("initial 1\n", f1);
+        fclose(f1);
+        FILE* f2 = fopen(test_file2, "wb");
+        assert(f2);
+        fputs("initial 2\n", f2);
+        fclose(f2);
+    }
+    Document* d1 = bm_open(&A.bm, test_file1);
+    assert(d1);
+    Document* d2 = bm_open(&A.bm, test_file2);
+    assert(d2);
+    app_set_doc(&A, d1);
+    assert(A.doc == d1);
+
+    /* Modify d1 */
+    doc_insert(d1, d1->q.text_len, "modified\n", 9u, 100u);
+    assert(d1->dirty);
+
+    /* Switch to d2 - changes to d1 must be auto-saved to disk */
+    app_set_doc(&A, d2);
+    assert(A.doc == d2);
+    assert(!d1->dirty);
+
+    /* Verify file on disk has the edits */
+    {
+        char disk_buf[128];
+        FILE* f1 = fopen(test_file1, "rb");
+        assert(f1);
+        size_t n = fread(disk_buf, 1, sizeof disk_buf - 1, f1);
+        disk_buf[n] = 0;
+        fclose(f1);
+        assert(strcmp(disk_buf, "initial 1\nmodified\n") == 0);
+    }
+
+    /* 14. Same file lookup in bm_open matches relative vs absolute path and hardlinks */
+    {
+        char abs1[PATH_MAX];
+        assert(realpath(test_file1, abs1));
+        Document* d1_reopen = bm_open(&A.bm, abs1);
+        assert(d1_reopen == d1);
+
+        const char* hardlink_file = "build/test_switch_hardlink.txt";
+        unlink(hardlink_file);
+        assert(link(test_file1, hardlink_file) == 0);
+        Document* d1_hardlink = bm_open(&A.bm, hardlink_file);
+        assert(d1_hardlink == d1);
+        unlink(hardlink_file);
+    }
+
+    /* 15. Next / Previous buffer commands */
+    assert(A.bm.count >= 2u);
+    app_set_doc(&A, d1);
+    execute_command(&A, "Next Buffer");
+    assert(A.doc == d2);
+    execute_command(&A, "Previous Buffer");
+    assert(A.doc == d1);
+
+    /* 16. Close Buffer command (both multi-buffer and last-buffer close) */
+    uint32_t cnt = A.bm.count;
+    execute_command(&A, "Close Buffer");
+    assert(A.bm.count == cnt - 1u);
+    assert(A.doc == d2);
+    /* Close d2: closing the last buffer opens a fresh empty buffer */
+    execute_command(&A, "Close Buffer");
+    assert(A.bm.count == 1u);
+    assert(A.doc != NULL);
+    assert(A.doc->path[0] == 0);
 
     if (A.picker) { picker_destroy(A.picker); MU_FREE(A.picker); A.picker = NULL; }
     bm_destroy(&A.bm);

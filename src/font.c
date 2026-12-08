@@ -58,13 +58,13 @@ struct FontSystem
     AtlasEntry*   entries;
     uint32_t      nentries;
     uint32_t      entry_cap;
-    mu_hash32_t   atlas_map;
-    uint32_t      shelf_x, shelf_y, shelf_h;
-    uint32_t      generation;
-    DirtyRect     dirty[512];
-    uint32_t      ndirty;
+    mu_ht_u64_u32_t atlas_map;
+    uint32_t        shelf_x, shelf_y, shelf_h;
+    uint32_t        generation;
+    DirtyRect       dirty[512];
+    uint32_t        ndirty;
 
-    mu_hash32_t   shape_map;
+    mu_ht_u64_u32_t shape_map;
     ShapeEntry*   shapes;
     uint32_t      nshapes;
     mu_vm_arena   shape_arena;
@@ -311,7 +311,7 @@ static void atlas_reset(FontSystem* fs)
     fs->nentries = 0u;
     fs->shelf_x = fs->shelf_y = fs->shelf_h = 0u;
     fs->generation++;
-    mu_hash32_clear(&fs->atlas_map);
+    mu_ht_u64_u32_clear(&fs->atlas_map);
     fs->ndirty = 1u;
     fs->dirty[0].x = 0u;
     fs->dirty[0].y = 0u;
@@ -355,14 +355,14 @@ static void atlas_init(FontSystem* fs)
     fs->nentries = 0u;
     fs->shelf_x = fs->shelf_y = fs->shelf_h = 0u;
     fs->generation = 1u;
-    mu_hash32_clear(&fs->atlas_map);
+    mu_ht_u64_u32_clear(&fs->atlas_map);
     fs->ndirty = 0u;
 }
 
 static void shape_reset(FontSystem* fs)
 {
     mu_vm_arena_reset(&fs->shape_arena);
-    mu_hash32_clear(&fs->shape_map);
+    mu_ht_u64_u32_clear(&fs->shape_map);
     fs->nshapes = 0u;
 }
 
@@ -444,8 +444,10 @@ FontSystem* font_create(uint32_t size_px, uint32_t scale)
     fs->shapes = (ShapeEntry*)MU_MALLOC((size_t)FONT_SHAPE_CAP * sizeof *fs->shapes);
     if (!fs->atlas_pixels || !fs->entries || !fs->shapes)
         goto fail;
-    if (!mu_hash32_init(&fs->atlas_map, FONT_ATLAS_CAP)) goto fail;
-    if (!mu_hash32_init(&fs->shape_map, FONT_SHAPE_CAP)) goto fail;
+    mu_ht_u64_u32_init(&fs->atlas_map);
+    mu_ht_u64_u32_init(&fs->shape_map);
+    if (!mu_ht_u64_u32_reserve(&fs->atlas_map, FONT_ATLAS_CAP)) goto fail;
+    if (!mu_ht_u64_u32_reserve(&fs->shape_map, FONT_SHAPE_CAP)) goto fail;
     if (!mu_vm_arena_init(&fs->shape_arena, 64u << 20, 64u << 10)) goto fail;
     fs->hb_buf = hb_buffer_create();
     if (!fs->hb_buf) goto fail;
@@ -468,8 +470,8 @@ void font_destroy(FontSystem* fs)
         if (fs->faces[i].hb) hb_font_destroy(fs->faces[i].hb);
         if (fs->faces[i].ft) FT_Done_Face(fs->faces[i].ft);
     }
-    mu_hash32_destroy(&fs->atlas_map);
-    mu_hash32_destroy(&fs->shape_map);
+    mu_ht_u64_u32_destroy(&fs->atlas_map);
+    mu_ht_u64_u32_destroy(&fs->shape_map);
     if (fs->hb_buf) hb_buffer_destroy(fs->hb_buf);
     mu_vm_arena_destroy(&fs->shape_arena);
     MU_FREE(fs->atlas_pixels);
@@ -570,7 +572,7 @@ const AtlasEntry* font_atlas_get(FontSystem* fs, uint16_t face_id, uint32_t glyp
                                  uint32_t phase)
 {
     uint64_t key;
-    uint32_t idx;
+    uint32_t* idx;
     AtlasEntry* e;
     FontFace* f;
     FT_GlyphSlot slot;
@@ -585,9 +587,10 @@ const AtlasEntry* font_atlas_get(FontSystem* fs, uint16_t face_id, uint32_t glyp
     if (!fs || face_id >= fs->nfaces) return NULL;
     phase %= FONT_SUBPIXEL;
     key = atlas_key(face_id, glyph, font_size(fs), phase);
-    if (mu_hash32_get(&fs->atlas_map, key, &idx) && idx != 0u &&
-        idx <= fs->nentries && fs->entries[idx - 1u].key == key)
-        return &fs->entries[idx - 1u];
+    idx = mu_ht_u64_u32_get(&fs->atlas_map, key);
+    if (idx && *idx != 0u &&
+        *idx <= fs->nentries && fs->entries[*idx - 1u].key == key)
+        return &fs->entries[*idx - 1u];
 
     f = &fs->faces[face_id];
     delta.x = (FT_Pos)(phase * 16); /* quarter-pixel in 26.6 */
@@ -623,7 +626,7 @@ const AtlasEntry* font_atlas_get(FontSystem* fs, uint16_t face_id, uint32_t glyp
         e->key = key;
         e->x = ax + 1u; e->y = ay + 1u; e->w = w; e->h = h;
         e->left = 0; e->top = 0;
-        mu_hash32_set(&fs->atlas_map, key, fs->nentries);
+        mu_ht_u64_u32_put(&fs->atlas_map, key, fs->nentries);
         add_dirty(fs, ax, ay, w + 2u, h + 2u);
         return e;
     }
@@ -676,7 +679,7 @@ const AtlasEntry* font_atlas_get(FontSystem* fs, uint16_t face_id, uint32_t glyp
         const uint8_t* p = src + (size_t)row * (color ? w : (uint32_t)slot->bitmap.pitch);
         memcpy(dst + (size_t)row * fs->atlas_size, p, w);
     }
-    mu_hash32_set(&fs->atlas_map, key, fs->nentries);
+    mu_ht_u64_u32_put(&fs->atlas_map, key, fs->nentries);
     add_dirty(fs, ax, ay, w + 2u, h + 2u);
     return e;
 }
@@ -717,7 +720,7 @@ uint32_t font_shape_line(FontSystem* fs, const uint8_t* text, uint32_t len,
     uint32_t map[QUILL_MAX_LINE * 2];
     uint32_t n = 0u, i, col = 0u;
     uint64_t key;
-    uint32_t idx;
+    uint32_t* idx;
     ShapeEntry* se;
     ShapedGlyph* glyphs;
     uint32_t count, cap;
@@ -731,14 +734,15 @@ uint32_t font_shape_line(FontSystem* fs, const uint8_t* text, uint32_t len,
 
     key = hash_bytes(text, len, ((uint64_t)font_size(fs) << 32) |
                                  ((uint64_t)len << 16) | (uint64_t)tab_width);
-    if (mu_hash32_get(&fs->shape_map, key, &idx) && idx != 0u &&
-        idx <= fs->nshapes && fs->shapes[idx - 1u].key == key &&
-        fs->shapes[idx - 1u].len == len &&
-        fs->shapes[idx - 1u].tab_width == tab_width &&
+    idx = mu_ht_u64_u32_get(&fs->shape_map, key);
+    if (idx && *idx != 0u &&
+        *idx <= fs->nshapes && fs->shapes[*idx - 1u].key == key &&
+        fs->shapes[*idx - 1u].len == len &&
+        fs->shapes[*idx - 1u].tab_width == tab_width &&
         memcmp((const uint8_t*)mu_vm_arena_base(&fs->shape_arena) +
-                   fs->shapes[idx - 1u].text_offset, text, len) == 0)
+                   fs->shapes[*idx - 1u].text_offset, text, len) == 0)
     {
-        se = &fs->shapes[idx - 1u];
+        se = &fs->shapes[*idx - 1u];
         *out = (const ShapedGlyph*)((const uint8_t*)mu_vm_arena_base(&fs->shape_arena) + se->offset);
         return se->count;
     }
@@ -852,7 +856,7 @@ uint32_t font_shape_line(FontSystem* fs, const uint8_t* text, uint32_t len,
             se->text_offset = (uint32_t)(src_copy - base);
             se->len = len;
             se->tab_width = tab_width;
-            mu_hash32_set(&fs->shape_map, key, fs->nshapes);
+            mu_ht_u64_u32_put(&fs->shape_map, key, fs->nshapes);
         }
     }
     *out = glyphs;

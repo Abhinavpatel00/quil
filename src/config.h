@@ -60,6 +60,8 @@ typedef struct MotionConfig
     char        session_file[QUILL_BG_PATH];
     /* Auto-save buffer when leaving Insert mode (Esc, operator, etc). */
     bool        auto_save_on_mode_change;
+    /* Auto-save buffer when switching to a different buffer. */
+    bool        auto_save_on_buffer_switch;
 } MotionConfig;
 
 void config_defaults(MotionConfig* cfg);
