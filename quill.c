@@ -8817,43 +8817,70 @@ bool vk_render_resize(VkRenderer* r, uint32_t width, uint32_t height)
     return create_swapchain(r);
 }
 
-static void write_vertices(FrameRes* f, const DrawList* dl)
+/* Quad corner order shared by every vertex type: two triangles, index 0 into
+ * the left/top edge, 1 into the right/bottom edge. Array indexing, no branches. */
+static const uint32_t QUAD_CX[6] = {0u, 1u, 0u, 1u, 0u, 1u};
+static const uint32_t QUAD_CY[6] = {0u, 0u, 1u, 0u, 1u, 1u};
+
+static void write_solids(SolidVert* dst, const SolidQuad* src, uint32_t n)
 {
-    SolidVert* sv = (SolidVert*)f->solid_map;
-    GlyphVert* gv = (GlyphVert*)f->glyph_map;
-    uint32_t i;
-    for (i = 0u; i < dl->nsolids; ++i)
+    for (uint32_t i = 0u; i < n; ++i)
     {
-        const SolidQuad* q = &dl->solids[i];
-        SolidVert* v = sv + (size_t)i * 6u;
-        float x0 = q->x, y0 = q->y, x1 = q->x + q->w, y1 = q->y + q->h;
-        v[0].pos[0] = x0; v[0].pos[1] = y0; v[0].uv[0] = 0.0f; v[0].uv[1] = 0.0f;
-        v[1].pos[0] = x1; v[1].pos[1] = y0; v[1].uv[0] = 1.0f; v[1].uv[1] = 0.0f;
-        v[2].pos[0] = x0; v[2].pos[1] = y1; v[2].uv[0] = 0.0f; v[2].uv[1] = 1.0f;
-        v[3].pos[0] = x1; v[3].pos[1] = y0; v[3].uv[0] = 1.0f; v[3].uv[1] = 0.0f;
-        v[4].pos[0] = x0; v[4].pos[1] = y1; v[4].uv[0] = 0.0f; v[4].uv[1] = 1.0f;
-        v[5].pos[0] = x1; v[5].pos[1] = y1; v[5].uv[0] = 1.0f; v[5].uv[1] = 1.0f;
+        const SolidQuad* q = &src[i];
+        SolidVert* v = dst + (size_t)i * 6u;
+        const float x[2] = {q->x, q->x + q->w}, y[2] = {q->y, q->y + q->h};
         for (uint32_t k = 0u; k < 6u; ++k)
         {
+            v[k].pos[0] = x[QUAD_CX[k]]; v[k].pos[1] = y[QUAD_CY[k]];
+            v[k].uv[0] = (float)QUAD_CX[k]; v[k].uv[1] = (float)QUAD_CY[k];
             v[k].color[0] = q->r; v[k].color[1] = q->g;
             v[k].color[2] = q->b; v[k].color[3] = q->a;
             v[k].size[0] = q->w; v[k].size[1] = q->h;
             v[k].radius = q->radius; v[k].pad = 0.0f;
         }
     }
-    for (i = 0u; f->vfx_buf && i < dl->nvfx; ++i)
+}
+
+static void write_glyphs(GlyphVert* dst, const GlyphQuad* src, uint32_t n)
+{
+    for (uint32_t i = 0u; i < n; ++i)
+    {
+        const GlyphQuad* q = &src[i];
+        GlyphVert* v = dst + (size_t)i * 6u;
+        const float x[2] = {q->x, q->x + q->w}, y[2] = {q->y, q->y + q->h};
+        const float u[2] = {q->u0, q->u1}, w[2] = {q->v0, q->v1};
+        for (uint32_t k = 0u; k < 6u; ++k)
+        {
+            v[k].pos[0] = x[QUAD_CX[k]]; v[k].pos[1] = y[QUAD_CY[k]];
+            v[k].uv[0] = u[QUAD_CX[k]]; v[k].uv[1] = w[QUAD_CY[k]];
+            v[k].color[0] = q->r; v[k].color[1] = q->g;
+            v[k].color[2] = q->b; v[k].color[3] = q->a;
+        }
+    }
+}
+
+static void write_vertices(FrameRes* f, const DrawList* dl)
+{
+    SolidVert* sv = (SolidVert*)f->solid_map;
+    GlyphVert* gv = (GlyphVert*)f->glyph_map;
+
+    /* Base layer first; the overlay is appended right after in the same two
+     * rings and drawn as a later batch (first-vertex offset), so panels
+     * composite above the editor text. */
+    write_solids(sv, dl->solids, dl->nsolids);
+    write_solids(sv + (size_t)dl->nsolids * 6u, dl->ov_solids, dl->nov_solids);
+    write_glyphs(gv, dl->glyphs, dl->nglyphs);
+    write_glyphs(gv + (size_t)dl->nglyphs * 6u, dl->ov_glyphs, dl->nov_glyphs);
+
+    if (!f->vfx_buf) return;
+    for (uint32_t i = 0u; i < dl->nvfx; ++i)
     {
         const VfxQuad* q = &dl->vfx[i];
         VfxVert* v = (VfxVert*)f->vfx_map + (size_t)i * 6u;
-        float x0 = q->x, y0 = q->y, x1 = q->x + q->w, y1 = q->y + q->h;
-        v[0].pos[0] = x0; v[0].pos[1] = y0; v[0].uv[0] = 0.0f; v[0].uv[1] = 0.0f;
-        v[1].pos[0] = x1; v[1].pos[1] = y0; v[1].uv[0] = 1.0f; v[1].uv[1] = 0.0f;
-        v[2].pos[0] = x0; v[2].pos[1] = y1; v[2].uv[0] = 0.0f; v[2].uv[1] = 1.0f;
-        v[3].pos[0] = x1; v[3].pos[1] = y0; v[3].uv[0] = 1.0f; v[3].uv[1] = 0.0f;
-        v[4].pos[0] = x0; v[4].pos[1] = y1; v[4].uv[0] = 0.0f; v[4].uv[1] = 1.0f;
-        v[5].pos[0] = x1; v[5].pos[1] = y1; v[5].uv[0] = 1.0f; v[5].uv[1] = 1.0f;
+        const float x[2] = {q->x, q->x + q->w}, y[2] = {q->y, q->y + q->h};
         for (uint32_t k = 0u; k < 6u; ++k)
         {
+            v[k].pos[0] = x[QUAD_CX[k]]; v[k].pos[1] = y[QUAD_CY[k]];
             v[k].color[0] = q->r; v[k].color[1] = q->g;
             v[k].color[2] = q->b; v[k].color[3] = q->a;
             v[k].params[0] = q->shape; v[k].params[1] = q->stroke;
@@ -8861,63 +8888,6 @@ static void write_vertices(FrameRes* f, const DrawList* dl)
             v[k].size[0] = q->w; v[k].size[1] = q->h;
         }
     }
-    for (i = 0u; i < dl->nglyphs; ++i)
-    {
-        const GlyphQuad* q = &dl->glyphs[i];
-        GlyphVert* v = gv + (size_t)i * 6u;
-        float x0 = q->x, y0 = q->y, x1 = q->x + q->w, y1 = q->y + q->h;
-        v[0].pos[0] = x0; v[0].pos[1] = y0; v[0].uv[0] = q->u0; v[0].uv[1] = q->v0;
-        v[1].pos[0] = x1; v[1].pos[1] = y0; v[1].uv[0] = q->u1; v[1].uv[1] = q->v0;
-        v[2].pos[0] = x0; v[2].pos[1] = y1; v[2].uv[0] = q->u0; v[2].uv[1] = q->v1;
-        v[3].pos[0] = x1; v[3].pos[1] = y0; v[3].uv[0] = q->u1; v[3].uv[1] = q->v0;
-        v[4].pos[0] = x0; v[4].pos[1] = y1; v[4].uv[0] = q->u0; v[4].uv[1] = q->v1;
-        v[5].pos[0] = x1; v[5].pos[1] = y1; v[5].uv[0] = q->u1; v[5].uv[1] = q->v1;
-        for (uint32_t k = 0u; k < 6u; ++k)
-        {
-            v[k].color[0] = q->r; v[k].color[1] = q->g;
-            v[k].color[2] = q->b; v[k].color[3] = q->a;
-        }
-    }
-    /* Overlay layer: appended after the base layer in BOTH buffers so the
-     * overlay's solids and glyphs are drawn in a later batch and composite on
-     * top of every base-layer primitive. */
-    for (i = 0u; i < dl->nov_solids; ++i)
-    {
-        const SolidQuad* q = &dl->ov_solids[i];
-        SolidVert* v = sv + (size_t)(dl->nsolids + i) * 6u;
-        float x0 = q->x, y0 = q->y, x1 = q->x + q->w, y1 = q->y + q->h;
-        v[0].pos[0] = x0; v[0].pos[1] = y0; v[0].uv[0] = 0.0f; v[0].uv[1] = 0.0f;
-        v[1].pos[0] = x1; v[1].pos[1] = y0; v[1].uv[0] = 1.0f; v[1].uv[1] = 0.0f;
-        v[2].pos[0] = x0; v[2].pos[1] = y1; v[2].uv[0] = 0.0f; v[2].uv[1] = 1.0f;
-        v[3].pos[0] = x1; v[3].pos[1] = y0; v[3].uv[0] = 1.0f; v[3].uv[1] = 0.0f;
-        v[4].pos[0] = x0; v[4].pos[1] = y1; v[4].uv[0] = 0.0f; v[4].uv[1] = 1.0f;
-        v[5].pos[0] = x1; v[5].pos[1] = y1; v[5].uv[0] = 1.0f; v[5].uv[1] = 1.0f;
-        for (uint32_t k = 0u; k < 6u; ++k)
-        {
-            v[k].color[0] = q->r; v[k].color[1] = q->g;
-            v[k].color[2] = q->b; v[k].color[3] = q->a;
-            v[k].size[0] = q->w; v[k].size[1] = q->h;
-            v[k].radius = q->radius; v[k].pad = 0.0f;
-        }
-    }
-    for (i = 0u; i < dl->nov_glyphs; ++i)
-    {
-        const GlyphQuad* q = &dl->ov_glyphs[i];
-        GlyphVert* v = gv + (size_t)(dl->nglyphs + i) * 6u;
-        float x0 = q->x, y0 = q->y, x1 = q->x + q->w, y1 = q->y + q->h;
-        v[0].pos[0] = x0; v[0].pos[1] = y0; v[0].uv[0] = q->u0; v[0].uv[1] = q->v0;
-        v[1].pos[0] = x1; v[1].pos[1] = y0; v[1].uv[0] = q->u1; v[1].uv[1] = q->v0;
-        v[2].pos[0] = x0; v[2].pos[1] = y1; v[2].uv[0] = q->u0; v[2].uv[1] = q->v1;
-        v[3].pos[0] = x1; v[3].pos[1] = y0; v[3].uv[0] = q->u1; v[3].uv[1] = q->v0;
-        v[4].pos[0] = x0; v[4].pos[1] = y1; v[4].uv[0] = q->u0; v[4].uv[1] = q->v1;
-        v[5].pos[0] = x1; v[5].pos[1] = y1; v[5].uv[0] = q->u1; v[5].uv[1] = q->v1;
-        for (uint32_t k = 0u; k < 6u; ++k)
-        {
-            v[k].color[0] = q->r; v[k].color[1] = q->g;
-            v[k].color[2] = q->b; v[k].color[3] = q->a;
-        }
-    }
-
 }
 
 static bool ensure_atlas_image(VkRenderer* r, FontSystem* fs)
