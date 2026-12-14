@@ -7792,6 +7792,22 @@ static bool make_view(VkRenderer* r, VkImage img, VkFormat format, VkImageView* 
     return true;
 }
 
+/* Destroy a device handle if it is live, then null it so a later teardown
+ * pass cannot double-destroy. Macro because the call name and handle are
+ * distinct tokens at every one of the ~40 call sites. */
+#define VK_DESTROY(dev, fn, handle) \
+    do { if (handle) { fn((dev), (handle), NULL); (handle) = VK_NULL_HANDLE; } } while (0)
+
+/* One vertex attribute description, all bound to binding 0. */
+static void vert_attr(VkVertexInputAttributeDescription* a, uint32_t i,
+                      uint32_t loc, VkFormat fmt, uint32_t off)
+{
+    a[i].binding = 0u;
+    a[i].location = loc;
+    a[i].format = fmt;
+    a[i].offset = off;
+}
+
 static bool make_shader(VkRenderer* r, const uint32_t* code, size_t bytes, VkShaderModule* mod)
 {
     VkShaderModuleCreateInfo si;
@@ -8047,27 +8063,27 @@ static bool create_pipelines(VkRenderer* r)
     VK_TRY(vkCreatePipelineLayout(r->dev, &pl, NULL, &r->glyph_layout));
 
     sb.binding = 0u; sb.stride = sizeof(SolidVert); sb.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
-    sa[0].binding = 0u; sa[0].location = 0u; sa[0].format = VK_FORMAT_R32G32_SFLOAT; sa[0].offset = 0u;
-    sa[1].binding = 0u; sa[1].location = 1u; sa[1].format = VK_FORMAT_R32G32B32A32_SFLOAT; sa[1].offset = 8u;
-    sa[2].binding = 0u; sa[2].location = 2u; sa[2].format = VK_FORMAT_R32G32_SFLOAT; sa[2].offset = 24u;
-    sa[3].binding = 0u; sa[3].location = 3u; sa[3].format = VK_FORMAT_R32G32_SFLOAT; sa[3].offset = 32u;
-    sa[4].binding = 0u; sa[4].location = 4u; sa[4].format = VK_FORMAT_R32_SFLOAT; sa[4].offset = 40u;
+    vert_attr(sa, 0u, 0u, VK_FORMAT_R32G32_SFLOAT, 0u);
+    vert_attr(sa, 1u, 1u, VK_FORMAT_R32G32B32A32_SFLOAT, 8u);
+    vert_attr(sa, 2u, 2u, VK_FORMAT_R32G32_SFLOAT, 24u);
+    vert_attr(sa, 3u, 3u, VK_FORMAT_R32G32_SFLOAT, 32u);
+    vert_attr(sa, 4u, 4u, VK_FORMAT_R32_SFLOAT, 40u);
     if (!make_pipeline(r, solid_vert, sizeof solid_vert, solid_frag, sizeof solid_frag,
                        &sb, sa, 5u, r->solid_layout, &r->solid_pipe))
         return false;
     gb.binding = 0u; gb.stride = sizeof(GlyphVert); gb.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
-    ga[0].binding = 0u; ga[0].location = 0u; ga[0].format = VK_FORMAT_R32G32_SFLOAT; ga[0].offset = 0u;
-    ga[1].binding = 0u; ga[1].location = 1u; ga[1].format = VK_FORMAT_R32G32_SFLOAT; ga[1].offset = 8u;
-    ga[2].binding = 0u; ga[2].location = 2u; ga[2].format = VK_FORMAT_R32G32B32A32_SFLOAT; ga[2].offset = 16u;
+    vert_attr(ga, 0u, 0u, VK_FORMAT_R32G32_SFLOAT, 0u);
+    vert_attr(ga, 1u, 1u, VK_FORMAT_R32G32_SFLOAT, 8u);
+    vert_attr(ga, 2u, 2u, VK_FORMAT_R32G32B32A32_SFLOAT, 16u);
     if (!make_pipeline(r, glyph_vert, sizeof glyph_vert, glyph_frag, sizeof glyph_frag,
                        &gb, ga, 3u, r->glyph_layout, &r->glyph_pipe))
         return false;
     vb.binding = 0u; vb.stride = sizeof(VfxVert); vb.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
-    va[0].binding = 0u; va[0].location = 0u; va[0].format = VK_FORMAT_R32G32_SFLOAT; va[0].offset = 0u;
-    va[1].binding = 0u; va[1].location = 1u; va[1].format = VK_FORMAT_R32G32B32A32_SFLOAT; va[1].offset = 8u;
-    va[2].binding = 0u; va[2].location = 2u; va[2].format = VK_FORMAT_R32G32B32A32_SFLOAT; va[2].offset = 24u;
-    va[3].binding = 0u; va[3].location = 3u; va[3].format = VK_FORMAT_R32G32_SFLOAT; va[3].offset = 40u;
-    va[4].binding = 0u; va[4].location = 4u; va[4].format = VK_FORMAT_R32G32_SFLOAT; va[4].offset = 48u;
+    vert_attr(va, 0u, 0u, VK_FORMAT_R32G32_SFLOAT, 0u);
+    vert_attr(va, 1u, 1u, VK_FORMAT_R32G32B32A32_SFLOAT, 8u);
+    vert_attr(va, 2u, 2u, VK_FORMAT_R32G32B32A32_SFLOAT, 24u);
+    vert_attr(va, 3u, 3u, VK_FORMAT_R32G32_SFLOAT, 40u);
+    vert_attr(va, 4u, 4u, VK_FORMAT_R32G32_SFLOAT, 48u);
     if (!make_pipeline(r, vfx_vert, sizeof vfx_vert, vfx_frag, sizeof vfx_frag,
                        &vb, va, 5u, r->vfx_layout, &r->vfx_pipe))
         return false;
@@ -8081,8 +8097,8 @@ static bool create_bg_pipeline(VkRenderer* r)
 {
     VkPushConstantRange pc;
     VkPipelineLayoutCreateInfo pl;
-    if (r->bg_pipe) { vkDestroyPipeline(r->dev, r->bg_pipe, NULL); r->bg_pipe = VK_NULL_HANDLE; }
-    if (r->bg_layout) { vkDestroyPipelineLayout(r->dev, r->bg_layout, NULL); r->bg_layout = VK_NULL_HANDLE; }
+    VK_DESTROY(r->dev, vkDestroyPipeline, r->bg_pipe);
+    VK_DESTROY(r->dev, vkDestroyPipelineLayout, r->bg_layout);
     memset(&pc, 0, sizeof pc);
     pc.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
     pc.size = 32u; /* vec2 uv_scale + vec2 uv_offset + opacity + dim + vignette + pad */
@@ -8101,13 +8117,13 @@ static bool create_bg_pipeline(VkRenderer* r)
 
 static void destroy_bg(VkRenderer* r)
 {
-    if (r->bg_pipe) { vkDestroyPipeline(r->dev, r->bg_pipe, NULL); r->bg_pipe = VK_NULL_HANDLE; }
-    if (r->bg_layout) { vkDestroyPipelineLayout(r->dev, r->bg_layout, NULL); r->bg_layout = VK_NULL_HANDLE; }
+    VK_DESTROY(r->dev, vkDestroyPipeline, r->bg_pipe);
+    VK_DESTROY(r->dev, vkDestroyPipelineLayout, r->bg_layout);
     if (r->bg_pool) { vkDestroyDescriptorPool(r->dev, r->bg_pool, NULL); r->bg_pool = VK_NULL_HANDLE; r->bg_desc = VK_NULL_HANDLE; }
-    if (r->bg_sampler) { vkDestroySampler(r->dev, r->bg_sampler, NULL); r->bg_sampler = VK_NULL_HANDLE; }
-    if (r->bg_view) { vkDestroyImageView(r->dev, r->bg_view, NULL); r->bg_view = VK_NULL_HANDLE; }
-    if (r->bg_image) { vkDestroyImage(r->dev, r->bg_image, NULL); r->bg_image = VK_NULL_HANDLE; }
-    if (r->bg_mem) { vkFreeMemory(r->dev, r->bg_mem, NULL); r->bg_mem = VK_NULL_HANDLE; }
+    VK_DESTROY(r->dev, vkDestroySampler, r->bg_sampler);
+    VK_DESTROY(r->dev, vkDestroyImageView, r->bg_view);
+    VK_DESTROY(r->dev, vkDestroyImage, r->bg_image);
+    VK_DESTROY(r->dev, vkFreeMemory, r->bg_mem);
     r->bg_w = 0u; r->bg_h = 0u;
 }
 
@@ -8327,8 +8343,8 @@ static bool ensure_vfx_buffer(VkRenderer* r, FrameRes* f)
                     &f->vfx_buf, &f->vfx_mem, &f->vfx_map))
         return true;
     if (f->vfx_map) vkUnmapMemory(r->dev, f->vfx_mem);
-    if (f->vfx_mem) vkFreeMemory(r->dev, f->vfx_mem, NULL);
-    if (f->vfx_buf) vkDestroyBuffer(r->dev, f->vfx_buf, NULL);
+    VK_DESTROY(r->dev, vkFreeMemory, f->vfx_mem);
+    VK_DESTROY(r->dev, vkDestroyBuffer, f->vfx_buf);
     f->vfx_map = NULL;
     f->vfx_mem = VK_NULL_HANDLE;
     f->vfx_buf = VK_NULL_HANDLE;
@@ -8450,13 +8466,13 @@ static void destroy_target(VkRenderer* r)
     {
         if (r->readback_map) vkUnmapMemory(r->dev, r->readback_mem);
         r->readback_map = NULL;
-        if (r->readback) vkDestroyBuffer(r->dev, r->readback, NULL);
-        if (r->readback_mem) vkFreeMemory(r->dev, r->readback_mem, NULL);
+        VK_DESTROY(r->dev, vkDestroyBuffer, r->readback);
+        VK_DESTROY(r->dev, vkFreeMemory, r->readback_mem);
         r->readback = VK_NULL_HANDLE; r->readback_mem = VK_NULL_HANDLE;
-        if (r->target_fb) vkDestroyFramebuffer(r->dev, r->target_fb, NULL);
-        if (r->target_view) vkDestroyImageView(r->dev, r->target_view, NULL);
-        if (r->target) vkDestroyImage(r->dev, r->target, NULL);
-        if (r->target_mem) vkFreeMemory(r->dev, r->target_mem, NULL);
+        VK_DESTROY(r->dev, vkDestroyFramebuffer, r->target_fb);
+        VK_DESTROY(r->dev, vkDestroyImageView, r->target_view);
+        VK_DESTROY(r->dev, vkDestroyImage, r->target);
+        VK_DESTROY(r->dev, vkFreeMemory, r->target_mem);
         r->target_fb = VK_NULL_HANDLE; r->target_view = VK_NULL_HANDLE;
         r->target = VK_NULL_HANDLE; r->target_mem = VK_NULL_HANDLE;
     }
@@ -8470,8 +8486,7 @@ static void destroy_target(VkRenderer* r)
             r->fbs[i] = VK_NULL_HANDLE; r->views[i] = VK_NULL_HANDLE; r->finished[i] = VK_NULL_HANDLE;
         }
         r->nimages = 0u;
-        if (r->swapchain) vkDestroySwapchainKHR(r->dev, r->swapchain, NULL);
-        r->swapchain = VK_NULL_HANDLE;
+        VK_DESTROY(r->dev, vkDestroySwapchainKHR, r->swapchain);
     }
 }
 
@@ -8769,30 +8784,30 @@ void vk_render_destroy(VkRenderer* r)
         if (f->solid_map) vkUnmapMemory(r->dev, f->solid_mem);
         if (f->glyph_map) vkUnmapMemory(r->dev, f->glyph_mem);
         if (f->vfx_map) vkUnmapMemory(r->dev, f->vfx_mem);
-        if (f->solid_buf) vkDestroyBuffer(r->dev, f->solid_buf, NULL);
-        if (f->solid_mem) vkFreeMemory(r->dev, f->solid_mem, NULL);
-        if (f->glyph_buf) vkDestroyBuffer(r->dev, f->glyph_buf, NULL);
-        if (f->glyph_mem) vkFreeMemory(r->dev, f->glyph_mem, NULL);
-        if (f->vfx_buf) vkDestroyBuffer(r->dev, f->vfx_buf, NULL);
-        if (f->vfx_mem) vkFreeMemory(r->dev, f->vfx_mem, NULL);
-        if (f->fence) vkDestroyFence(r->dev, f->fence, NULL);
-        if (f->acquire) vkDestroySemaphore(r->dev, f->acquire, NULL);
+        VK_DESTROY(r->dev, vkDestroyBuffer, f->solid_buf);
+        VK_DESTROY(r->dev, vkFreeMemory, f->solid_mem);
+        VK_DESTROY(r->dev, vkDestroyBuffer, f->glyph_buf);
+        VK_DESTROY(r->dev, vkFreeMemory, f->glyph_mem);
+        VK_DESTROY(r->dev, vkDestroyBuffer, f->vfx_buf);
+        VK_DESTROY(r->dev, vkFreeMemory, f->vfx_mem);
+        VK_DESTROY(r->dev, vkDestroyFence, f->fence);
+        VK_DESTROY(r->dev, vkDestroySemaphore, f->acquire);
     }
-    if (r->pool) vkDestroyCommandPool(r->dev, r->pool, NULL);
-    if (r->solid_pipe) vkDestroyPipeline(r->dev, r->solid_pipe, NULL);
-    if (r->glyph_pipe) vkDestroyPipeline(r->dev, r->glyph_pipe, NULL);
-    if (r->vfx_pipe) vkDestroyPipeline(r->dev, r->vfx_pipe, NULL);
-    if (r->solid_layout) vkDestroyPipelineLayout(r->dev, r->solid_layout, NULL);
-    if (r->glyph_layout) vkDestroyPipelineLayout(r->dev, r->glyph_layout, NULL);
-    if (r->vfx_layout) vkDestroyPipelineLayout(r->dev, r->vfx_layout, NULL);
+    VK_DESTROY(r->dev, vkDestroyCommandPool, r->pool);
+    VK_DESTROY(r->dev, vkDestroyPipeline, r->solid_pipe);
+    VK_DESTROY(r->dev, vkDestroyPipeline, r->glyph_pipe);
+    VK_DESTROY(r->dev, vkDestroyPipeline, r->vfx_pipe);
+    VK_DESTROY(r->dev, vkDestroyPipelineLayout, r->solid_layout);
+    VK_DESTROY(r->dev, vkDestroyPipelineLayout, r->glyph_layout);
+    VK_DESTROY(r->dev, vkDestroyPipelineLayout, r->vfx_layout);
     destroy_bg(r);
-    if (r->sampler) vkDestroySampler(r->dev, r->sampler, NULL);
-    if (r->atlas_view) vkDestroyImageView(r->dev, r->atlas_view, NULL);
-    if (r->atlas) vkDestroyImage(r->dev, r->atlas, NULL);
-    if (r->atlas_mem) vkFreeMemory(r->dev, r->atlas_mem, NULL);
-    if (r->desc_pool) vkDestroyDescriptorPool(r->dev, r->desc_pool, NULL);
-    if (r->desc_layout) vkDestroyDescriptorSetLayout(r->dev, r->desc_layout, NULL);
-    if (r->pass) vkDestroyRenderPass(r->dev, r->pass, NULL);
+    VK_DESTROY(r->dev, vkDestroySampler, r->sampler);
+    VK_DESTROY(r->dev, vkDestroyImageView, r->atlas_view);
+    VK_DESTROY(r->dev, vkDestroyImage, r->atlas);
+    VK_DESTROY(r->dev, vkFreeMemory, r->atlas_mem);
+    VK_DESTROY(r->dev, vkDestroyDescriptorPool, r->desc_pool);
+    VK_DESTROY(r->dev, vkDestroyDescriptorSetLayout, r->desc_layout);
+    VK_DESTROY(r->dev, vkDestroyRenderPass, r->pass);
     if (r->dev) vkDestroyDevice(r->dev, NULL);
     if (r->surface) vkDestroySurfaceKHR(r->instance, r->surface, NULL);
     if (r->debug)
@@ -8899,9 +8914,9 @@ static bool ensure_atlas_image(VkRenderer* r, FontSystem* fs)
     if (r->atlas_size == size) return true;
     if (!r->desc) return false;
     vkDeviceWaitIdle(r->dev);
-    if (r->atlas_view) vkDestroyImageView(r->dev, r->atlas_view, NULL);
-    if (r->atlas) vkDestroyImage(r->dev, r->atlas, NULL);
-    if (r->atlas_mem) vkFreeMemory(r->dev, r->atlas_mem, NULL);
+    VK_DESTROY(r->dev, vkDestroyImageView, r->atlas_view);
+    VK_DESTROY(r->dev, vkDestroyImage, r->atlas);
+    VK_DESTROY(r->dev, vkFreeMemory, r->atlas_mem);
     r->atlas_view = VK_NULL_HANDLE;
     r->atlas = VK_NULL_HANDLE;
     r->atlas_mem = VK_NULL_HANDLE;
