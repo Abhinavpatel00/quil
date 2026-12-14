@@ -5,7 +5,9 @@ State: quill.c (single TU, ~13.9k lines) replaced src/ modules; Makefile builds
 src/ kept as reference until simplification passes finish. Gates: `make check`
 (19 tests + 3 headless screenshots w/ validation + libvterm upstream 42/42).
 Render-equivalence check: pixel-diff headless screenshots; only the status-bar
-clock box (x44-53, y0-21) may differ between runs.
+clock box (x44-53, y0-21) may differ between runs. Sanitizer gate: build quill_lib.o + tests with
+-fsanitize=address,undefined -O1 and run (core/syntax/modal/picker/session/
+theme all pass clean).
 
 Done:
 - Single-file assembly (commit "single-file rewrite"), make check green.
