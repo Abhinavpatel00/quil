@@ -10,7 +10,9 @@ clock box (x44-53, y0-21) may differ between runs. Sanitizer gate: build quill_l
 theme all pass clean).
 Pass 3 started: shaping-cache hash now mu_hash_bytes (wyhash) instead of a
 local FNV clone; remaining single-use helpers audited and kept (all are
-distinct transforms per AGENTS rule 15).
+distinct transforms per AGENTS rule 15). Line-copy (yy with no selection) now
+uses mu_quill_offset_to_cursor + mu_quill_line_offset instead of two
+char-by-char newline scans; both App helpers deleted.
 
 Done:
 - Single-file assembly (commit "single-file rewrite"), make check green.
