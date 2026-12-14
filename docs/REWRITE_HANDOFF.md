@@ -8,6 +8,9 @@ Render-equivalence check: pixel-diff headless screenshots; only the status-bar
 clock box (x44-53, y0-21) may differ between runs. Sanitizer gate: build quill_lib.o + tests with
 -fsanitize=address,undefined -O1 and run (core/syntax/modal/picker/session/
 theme all pass clean).
+Pass 3 started: shaping-cache hash now mu_hash_bytes (wyhash) instead of a
+local FNV clone; remaining single-use helpers audited and kept (all are
+distinct transforms per AGENTS rule 15).
 
 Done:
 - Single-file assembly (commit "single-file rewrite"), make check green.
