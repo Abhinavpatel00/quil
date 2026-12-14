@@ -77,13 +77,10 @@ VTERM_OBJS    = $(patsubst $(VTERM_DIR)/src/%.c,$(BUILD)/vterm_%.o,$(wildcard $(
 
 TS_CFLAGS := -std=c11 -O3 -march=native -DNDEBUG -D_GNU_SOURCE -fno-strict-aliasing -MMD -MP -Ithird_party
 
-MODAL_OBJS := $(BUILD)/search.o $(BUILD)/selection_set.o $(BUILD)/modal.o \
-              $(BUILD)/buffers.o $(BUILD)/config.o $(BUILD)/picker.o $(BUILD)/vfx.o \
-              $(BUILD)/theme.o $(BUILD)/session.o
-APP_OBJS := $(BUILD)/main.o $(BUILD)/document.o $(BUILD)/syntax.o \
-            $(BUILD)/syntax_queries.o $(BUILD)/font.o $(BUILD)/frame.o \
-            $(BUILD)/platform.o $(BUILD)/render_vk.o $(MODAL_OBJS)
-CORE_OBJS := $(BUILD)/document.o $(BUILD)/syntax.o $(BUILD)/syntax_queries.o
+# The whole editor is one translation unit: quill.c. Tests link QUILL_LIB,
+# the same file with main() renamed so the test's own main() survives.
+QUILL_OBJ := $(BUILD)/quill.o
+QUILL_LIB := $(BUILD)/quill_lib.o
 GRAMMAR_OBJS := $(BUILD)/c_parser.o $(BUILD)/json_parser.o \
                 $(BUILD)/rust_parser.o $(BUILD)/rust_scanner.o \
                 $(BUILD)/python_parser.o $(BUILD)/python_scanner.o \
@@ -105,9 +102,6 @@ all: quill
 
 $(BUILD):
 	mkdir -p $(BUILD)
-
-$(BUILD)/%.o: src/%.c | $(BUILD)
-	$(CC) $(CFLAGS) -c $< -o $@
 
 $(BUILD)/tree_sitter.o: third_party/tree-sitter/lib.c | $(BUILD)
 	$(CC) $(TS_CFLAGS) -c $< -o $@
@@ -161,8 +155,14 @@ submodule:
 	git submodule update --init --depth 1 --single-branch --recursive
 	@$(MAKE) --no-print-directory prune-glfw
 
-quill: $(APP_OBJS) $(BUILD)/terminal.o $(TS_OBJS) $(VTERM_OBJS) $(GLFW_DEPS)
-	$(CC) $(CFLAGS) -o $@ $(APP_OBJS) $(BUILD)/terminal.o $(TS_OBJS) $(VTERM_OBJS) $(LDLIBS)
+quill: $(QUILL_OBJ) $(TS_OBJS) $(VTERM_OBJS) $(GLFW_DEPS)
+	$(CC) $(CFLAGS) -o $@ $(QUILL_OBJ) $(TS_OBJS) $(VTERM_OBJS) $(LDLIBS)
+
+$(QUILL_OBJ): quill.c | $(BUILD)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(QUILL_LIB): quill.c | $(BUILD)
+	$(CC) $(CFLAGS) -Dmain=quill_app_main -c $< -o $@
 
 # --- install ---------------------------------------------------------------
 # Installed as `mu`; a missing config is seeded from quill.conf.example. Themes
@@ -261,44 +261,43 @@ $(BUILD)/test_modal_spec.o: tests/test_modal_spec.c | $(BUILD)
 $(BUILD)/test_dramatic.o: tests/test_dramatic.c | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(BUILD)/test_core: $(BUILD)/test_core.o $(CORE_OBJS) $(TS_OBJS) $(GLFW_DEPS)
+$(BUILD)/test_core: $(BUILD)/test_core.o $(QUILL_LIB) $(TS_OBJS) $(VTERM_OBJS) $(GLFW_DEPS)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-$(BUILD)/test_syntax: $(BUILD)/test_syntax.o $(CORE_OBJS) $(TS_OBJS) $(GLFW_DEPS)
+$(BUILD)/test_syntax: $(BUILD)/test_syntax.o $(QUILL_LIB) $(TS_OBJS) $(VTERM_OBJS) $(GLFW_DEPS)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-$(BUILD)/test_c_highlight: $(BUILD)/test_c_highlight.o $(CORE_OBJS) $(TS_OBJS) $(GLFW_DEPS)
+$(BUILD)/test_c_highlight: $(BUILD)/test_c_highlight.o $(QUILL_LIB) $(TS_OBJS) $(VTERM_OBJS) $(GLFW_DEPS)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-$(BUILD)/test_lang_highlight: $(BUILD)/test_lang_highlight.o $(CORE_OBJS) $(TS_OBJS) $(GLFW_DEPS)
+$(BUILD)/test_lang_highlight: $(BUILD)/test_lang_highlight.o $(QUILL_LIB) $(TS_OBJS) $(VTERM_OBJS) $(GLFW_DEPS)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-$(BUILD)/test_highlight_cache: $(BUILD)/test_highlight_cache.o $(CORE_OBJS) $(TS_OBJS) $(GLFW_DEPS)
+$(BUILD)/test_highlight_cache: $(BUILD)/test_highlight_cache.o $(QUILL_LIB) $(TS_OBJS) $(VTERM_OBJS) $(GLFW_DEPS)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-$(BUILD)/test_font: $(BUILD)/test_font.o $(BUILD)/font.o $(GLFW_DEPS)
+$(BUILD)/test_font: $(BUILD)/test_font.o $(QUILL_LIB) $(TS_OBJS) $(VTERM_OBJS) $(GLFW_DEPS)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-$(BUILD)/test_frame: $(BUILD)/test_frame.o $(CORE_OBJS) $(BUILD)/font.o $(BUILD)/frame.o $(MODAL_OBJS) $(TS_OBJS) $(GLFW_DEPS)
+$(BUILD)/test_frame: $(BUILD)/test_frame.o $(QUILL_LIB) $(TS_OBJS) $(VTERM_OBJS) $(GLFW_DEPS)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-$(BUILD)/test_modal: $(BUILD)/test_modal.o $(CORE_OBJS) $(BUILD)/font.o $(BUILD)/frame.o $(MODAL_OBJS) $(TS_OBJS) $(GLFW_DEPS)
+$(BUILD)/test_modal: $(BUILD)/test_modal.o $(QUILL_LIB) $(TS_OBJS) $(VTERM_OBJS) $(GLFW_DEPS)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-$(BUILD)/test_picker: $(BUILD)/test_picker.o $(CORE_OBJS) $(BUILD)/font.o $(BUILD)/frame.o $(MODAL_OBJS) $(TS_OBJS) $(GLFW_DEPS)
+$(BUILD)/test_picker: $(BUILD)/test_picker.o $(QUILL_LIB) $(TS_OBJS) $(VTERM_OBJS) $(GLFW_DEPS)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-$(BUILD)/test_animation: $(BUILD)/test_animation.o $(CORE_OBJS) $(BUILD)/font.o $(BUILD)/frame.o $(MODAL_OBJS) $(TS_OBJS) $(GLFW_DEPS)
+$(BUILD)/test_animation: $(BUILD)/test_animation.o $(QUILL_LIB) $(TS_OBJS) $(VTERM_OBJS) $(GLFW_DEPS)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-$(BUILD)/test_vfx: $(BUILD)/test_vfx.o $(CORE_OBJS) $(BUILD)/font.o $(BUILD)/frame.o $(MODAL_OBJS) $(TS_OBJS) $(GLFW_DEPS)
+$(BUILD)/test_vfx: $(BUILD)/test_vfx.o $(QUILL_LIB) $(TS_OBJS) $(VTERM_OBJS) $(GLFW_DEPS)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-$(BUILD)/test_input: $(BUILD)/test_input.o $(filter-out $(BUILD)/main.o,$(APP_OBJS)) $(BUILD)/terminal.o $(TS_OBJS) $(VTERM_OBJS) $(GLFW_DEPS)
+$(BUILD)/test_input: $(BUILD)/test_input.o $(QUILL_LIB) $(TS_OBJS) $(VTERM_OBJS) $(VTERM_OBJS) $(GLFW_DEPS)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-
-$(BUILD)/test_dramatic: $(BUILD)/test_dramatic.o $(filter-out $(BUILD)/main.o,$(APP_OBJS)) $(BUILD)/terminal.o $(TS_OBJS) $(VTERM_OBJS) $(GLFW_DEPS)
+$(BUILD)/test_dramatic: $(BUILD)/test_dramatic.o $(QUILL_LIB) $(TS_OBJS) $(VTERM_OBJS) $(VTERM_OBJS) $(GLFW_DEPS)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-$(BUILD)/test_vk: $(BUILD)/test_vk.o $(APP_OBJS) $(TS_OBJS) $(GLFW_DEPS)
-	$(CC) $(CFLAGS) -o $@ $(BUILD)/test_vk.o $(CORE_OBJS) $(BUILD)/font.o $(BUILD)/frame.o $(BUILD)/render_vk.o $(MODAL_OBJS) $(TS_OBJS) $(LDLIBS)
-$(BUILD)/test_appearance: $(BUILD)/test_appearance.o $(APP_OBJS) $(TS_OBJS) $(GLFW_DEPS)
-	$(CC) $(CFLAGS) -o $@ $(BUILD)/test_appearance.o $(CORE_OBJS) $(BUILD)/font.o $(BUILD)/frame.o $(BUILD)/render_vk.o $(MODAL_OBJS) $(TS_OBJS) $(LDLIBS)
-$(BUILD)/test_theme: $(BUILD)/test_theme.o $(BUILD)/theme.o $(BUILD)/config.o $(BUILD)/vfx.o $(GLFW_DEPS)
+$(BUILD)/test_vk: $(BUILD)/test_vk.o $(QUILL_LIB) $(TS_OBJS) $(VTERM_OBJS) $(GLFW_DEPS)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-$(BUILD)/test_session: $(BUILD)/test_session.o $(CORE_OBJS) $(BUILD)/buffers.o $(BUILD)/session.o $(TS_OBJS) $(GLFW_DEPS)
+$(BUILD)/test_appearance: $(BUILD)/test_appearance.o $(QUILL_LIB) $(TS_OBJS) $(VTERM_OBJS) $(GLFW_DEPS)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-$(BUILD)/test_terminal: $(BUILD)/test_terminal.o $(CORE_OBJS) $(BUILD)/font.o $(BUILD)/frame.o $(BUILD)/terminal.o $(MODAL_OBJS) $(TS_OBJS) $(VTERM_OBJS) $(GLFW_DEPS)
+$(BUILD)/test_theme: $(BUILD)/test_theme.o $(QUILL_LIB) $(TS_OBJS) $(VTERM_OBJS) $(GLFW_DEPS)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-$(BUILD)/test_modal_spec: $(BUILD)/test_modal_spec.o $(CORE_OBJS) $(BUILD)/font.o $(BUILD)/frame.o $(MODAL_OBJS) $(TS_OBJS) $(VTERM_OBJS) $(GLFW_DEPS)
+$(BUILD)/test_session: $(BUILD)/test_session.o $(QUILL_LIB) $(TS_OBJS) $(VTERM_OBJS) $(GLFW_DEPS)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+$(BUILD)/test_terminal: $(BUILD)/test_terminal.o $(QUILL_LIB) $(TS_OBJS) $(VTERM_OBJS) $(VTERM_OBJS) $(GLFW_DEPS)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+$(BUILD)/test_modal_spec: $(BUILD)/test_modal_spec.o $(QUILL_LIB) $(TS_OBJS) $(VTERM_OBJS) $(VTERM_OBJS) $(GLFW_DEPS)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 # `make test_vfx` etc. still work, but produce build/test_vfx only.
@@ -335,7 +334,7 @@ check: quill $(TEST_BINS)
 	sh tests/run_upstream_libvterm.sh
 
 TEST_OBJS := $(BUILD)/test_core.o $(BUILD)/test_syntax.o $(BUILD)/test_c_highlight.o $(BUILD)/test_lang_highlight.o $(BUILD)/test_highlight_cache.o $(BUILD)/test_font.o $(BUILD)/test_frame.o $(BUILD)/test_modal.o $(BUILD)/test_picker.o $(BUILD)/test_animation.o $(BUILD)/test_vfx.o $(BUILD)/test_input.o $(BUILD)/test_dramatic.o $(BUILD)/test_vk.o $(BUILD)/test_appearance.o $(BUILD)/test_theme.o $(BUILD)/test_session.o $(BUILD)/test_terminal.o $(BUILD)/test_modal_spec.o
-DEPS := $(APP_OBJS:.o=.d) $(TS_OBJS:.o=.d) $(TEST_OBJS:.o=.d) $(BUILD)/terminal.d $(VTERM_OBJS:.o=.d)
+DEPS := $(BUILD)/quill.d $(BUILD)/quill_lib.d $(TEST_OBJS:.o=.d) $(TS_OBJS:.o=.d) $(VTERM_OBJS:.o=.d)
 -include $(DEPS)
 
 clean:
