@@ -12815,32 +12815,6 @@ static void search_char(App* a, unsigned int cp)
     a->redraw = true;
 }
 
-static uint32_t line_start_offset(App* a, uint32_t off)
-{
-    uint32_t i;
-    if (off > a->doc->q.text_len) off = a->doc->q.text_len;
-    for (i = off; i > 0u; --i)
-    {
-        char ch;
-        mu_quill_text(&a->doc->q, i - 1u, 1u, &ch);
-        if (ch == '\n') return i;
-    }
-    return 0u;
-}
-
-static uint32_t line_end_offset(App* a, uint32_t off)
-{
-    uint32_t i;
-    if (off > a->doc->q.text_len) off = a->doc->q.text_len;
-    for (i = off; i < a->doc->q.text_len; ++i)
-    {
-        char ch;
-        mu_quill_text(&a->doc->q, i, 1u, &ch);
-        if (ch == '\n') return i;
-    }
-    return a->doc->q.text_len;
-}
-
 static void set_ranges_for_clipboard(App* a, const uint32_t* starts, const uint32_t* ends)
 {
     uint32_t i;
@@ -12914,9 +12888,12 @@ static bool copy_selection_to_clipboard(App* a, bool cut)
         ends[i] = ss_max(&a->ss.c[i]);
         if (starts[i] == ends[i])
         {
-            starts[i] = line_start_offset(a, a->ss.c[i].head);
-            ends[i] = line_end_offset(a, a->ss.c[i].head);
-            if (ends[i] < a->doc->q.text_len) ends[i]++;
+            /* Cursor with no selection: copy the cursor's whole line, newline
+             * included. mu_quill_line_offset(line+1) is text_len past the last
+             * line, which is exactly the old scan+bump result. */
+            uint32_t line = mu_quill_offset_to_cursor(&a->doc->q, a->ss.c[i].head).line;
+            starts[i] = mu_quill_line_offset(&a->doc->q, line);
+            ends[i] = mu_quill_line_offset(&a->doc->q, line + 1u);
         }
         if (i > 0u)
         {
