@@ -3490,18 +3490,6 @@ struct FontSystem
     hb_buffer_t*  hb_buf;
 };
 
-static uint64_t hash_bytes(const uint8_t* s, uint32_t n, uint64_t seed)
-{
-    uint64_t h = 1469598103934665603ull ^ seed;
-    uint32_t i;
-    for (i = 0u; i < n; ++i)
-    {
-        h ^= s[i];
-        h *= 1099511628211ull;
-    }
-    return h;
-}
-
 /* Font discovery without fontconfig.
  *
  * fontconfig used to resolve the FALLBACK face (and, via FcNameParse, was the
@@ -4151,8 +4139,8 @@ uint32_t font_shape_line(FontSystem* fs, const uint8_t* text, uint32_t len,
     if (len > QUILL_MAX_LINE) len = QUILL_MAX_LINE;
     if (tab_width == 0u) tab_width = QUILL_TAB_WIDTH;
 
-    key = hash_bytes(text, len, ((uint64_t)font_size(fs) << 32) |
-                                 ((uint64_t)len << 16) | (uint64_t)tab_width);
+    key = mu_hash_bytes(text, len, ((uint64_t)font_size(fs) << 32) |
+                                   ((uint64_t)len << 16) | (uint64_t)tab_width);
     idx = mu_ht_u64_u32_get(&fs->shape_map, key);
     if (idx && *idx != 0u &&
         *idx <= fs->nshapes && fs->shapes[*idx - 1u].key == key &&
