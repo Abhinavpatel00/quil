@@ -80,11 +80,20 @@ yanks/deletes without touching the clipboard. Registers are fixed-capacity
 Hybrid selection-set model:
 
 - `Ctrl-n`: select word under cursor, then add next occurrence.
+- `Ctrl-Shift-n`: add the previous occurrence.
 - `Ctrl-Alt-p`: remove last cursor.
+- `Ctrl-Alt-a`: select all occurrences of the current word/selection.
+- `Ctrl-Alt-c`: collapse to primary.
 - `Alt-click`: add a cursor.
 - `<Space>ma`: select all occurrences of the current word/selection.
 - `<Space>mc`: collapse to primary.
 - `<Space>mn`: add next occurrence.
+
+Search & replace panel: `/` or `?` opens Find, `Ctrl-h` or `<Space>sr` opens with
+focus on Replace. `Tab` switches fields, `Enter` in Find selects the next match,
+`Enter` in Replace replaces the current match (or finds and replaces the next),
+and `Ctrl-Enter` replaces all matches in one undo group. The panel shows a live
+match count and highlights matches while typing; `Esc` closes it.
 
 `SelectionSet` keeps anchors/heads, normalizes overlapping ranges, and applies
 multi-range replacements in descending offset order inside one undo group.

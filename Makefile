@@ -63,7 +63,7 @@ GLFW_DEPS   :=
 GLFW_USE    :=
 endif
 CFLAGS  := -std=c99 -O2 -Wall -Wextra -Werror -fno-strict-aliasing -march=native -D_GNU_SOURCE -MMD -MP
-CFLAGS  += -I$(MYLIB) -Isrc -Ithird_party -Ithird_party/mu_lib -Ithird_party/tree-sitter -Ithird_party/libvterm/include
+CFLAGS  += -I$(MYLIB) -I. -Ithird_party -Ithird_party/mu_lib -Ithird_party/tree-sitter -Ithird_party/libvterm/include
 CFLAGS  += -I$(GLFW_DIR)/include
 CFLAGS  += $(shell $(PKGCONFIG) --cflags freetype2 harfbuzz vulkan)
 LDLIBS := $(shell $(PKGCONFIG) --libs freetype2 harfbuzz vulkan) -lm
@@ -208,18 +208,18 @@ uninstall:
 	rm -f $(DESTDIR)$(PREFIX)/bin/mu
 	@echo "removed $(DESTDIR)$(PREFIX)/bin/mu (config kept in $(XDG_CONFIG_HOME)/mu)"
 
-shaders: src/spv.h
+shaders: spv.h
 
-src/spv.h: shaders/solid.vert shaders/solid.frag shaders/glyph.vert shaders/glyph.frag shaders/vfx.vert shaders/vfx.frag shaders/bg.vert shaders/bg.frag
-	mkdir -p src/spv
-	glslangValidator -V shaders/solid.vert -o src/spv/solid.vert.spv
-	glslangValidator -V shaders/solid.frag -o src/spv/solid.frag.spv
-	glslangValidator -V shaders/glyph.vert -o src/spv/glyph.vert.spv
-	glslangValidator -V shaders/glyph.frag -o src/spv/glyph.frag.spv
-	glslangValidator -V shaders/vfx.vert -o src/spv/vfx.vert.spv
-	glslangValidator -V shaders/vfx.frag -o src/spv/vfx.frag.spv
-	glslangValidator -V shaders/bg.vert -o src/spv/bg.vert.spv
-	glslangValidator -V shaders/bg.frag -o src/spv/bg.frag.spv
+spv.h: shaders/solid.vert shaders/solid.frag shaders/glyph.vert shaders/glyph.frag shaders/vfx.vert shaders/vfx.frag shaders/bg.vert shaders/bg.frag
+	mkdir -p build/spv
+	glslangValidator -V shaders/solid.vert -o build/spv/solid.vert.spv
+	glslangValidator -V shaders/solid.frag -o build/spv/solid.frag.spv
+	glslangValidator -V shaders/glyph.vert -o build/spv/glyph.vert.spv
+	glslangValidator -V shaders/glyph.frag -o build/spv/glyph.frag.spv
+	glslangValidator -V shaders/vfx.vert -o build/spv/vfx.vert.spv
+	glslangValidator -V shaders/vfx.frag -o build/spv/vfx.frag.spv
+	glslangValidator -V shaders/bg.vert -o build/spv/bg.vert.spv
+	glslangValidator -V shaders/bg.frag -o build/spv/bg.frag.spv
 	python3 tools/gen_spv.py
 
 $(BUILD)/test_core.o: tests/test_core.c | $(BUILD)
@@ -283,9 +283,9 @@ $(BUILD)/test_animation: $(BUILD)/test_animation.o $(QUILL_LIB) $(TS_OBJS) $(VTE
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 $(BUILD)/test_vfx: $(BUILD)/test_vfx.o $(QUILL_LIB) $(TS_OBJS) $(VTERM_OBJS) $(GLFW_DEPS)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-$(BUILD)/test_input: $(BUILD)/test_input.o $(QUILL_LIB) $(TS_OBJS) $(VTERM_OBJS) $(VTERM_OBJS) $(GLFW_DEPS)
+$(BUILD)/test_input: $(BUILD)/test_input.o $(TS_OBJS) $(VTERM_OBJS) $(GLFW_DEPS)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-$(BUILD)/test_dramatic: $(BUILD)/test_dramatic.o $(QUILL_LIB) $(TS_OBJS) $(VTERM_OBJS) $(VTERM_OBJS) $(GLFW_DEPS)
+$(BUILD)/test_dramatic: $(BUILD)/test_dramatic.o $(TS_OBJS) $(VTERM_OBJS) $(GLFW_DEPS)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 $(BUILD)/test_vk: $(BUILD)/test_vk.o $(QUILL_LIB) $(TS_OBJS) $(VTERM_OBJS) $(GLFW_DEPS)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)

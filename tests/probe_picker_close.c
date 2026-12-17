@@ -2,7 +2,7 @@
  * Drives the real app callbacks (app_on_key / app_on_char / picker_hit_test)
  * the same way GLFW would. */
 #define main quill_main
-#include "../src/main.c"
+#include "../quill.c"
 #undef main
 
 #include <assert.h>

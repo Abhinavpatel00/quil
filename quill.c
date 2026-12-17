@@ -1,6 +1,5 @@
 /* quill.c -- single-file Quill: a Vulkan editor backed by mu_quill.
- * Assembled from the src modules; src/ stays as reference until this file
- * fully replaces it.
+ * Single translation unit; public declarations live in quill.h.
  */
 
 #include <ctype.h>
@@ -16,6 +15,7 @@
 #include <pty.h>
 #include <setjmp.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -28,1145 +28,7 @@
 #include <vterm_keycodes.h>
 #include "stb/stb_image.h"
 #include "stb/stb_image_write.h"
-/* quill.h -- shared types for the Quill Vulkan editor.
- * Data layout first; no LSP, no completion. Tree-sitter is the only
- * language service. */
-#ifndef QUILL_H
-#define QUILL_H
-
-#include <stdint.h>
-#include <stdbool.h>
-#include <stddef.h>
-#include <string.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <math.h>
-#if defined(__linux__)
-#include <malloc.h>
-#endif
-
-#include "third_party/mu_lib/mu/mu_quill.h"
-#include "third_party/mu_lib/mu/mu_vm_arena.h"
-#include "third_party/mu_lib/mu/mu_small_vec.h"
-#include "third_party/mu_lib/mu/mu_hash_table.h"
-#include "third_party/mu_lib/mu/mu_frame_allocator.h"
-#include "third_party/mu_lib/mu/mu_perf.h"
-#include "third_party/mu_lib/mu/mu_sort.h"
-
-#define QUILL_MAX_LINE      8192u
-#define QUILL_MAX_VISIBLE   256u
-#define QUILL_MAX_SPANS     8192u
-/* Glyph ring capacity. Measured worst-case usage with the diag harness across
- * 1280x800 .. 3840x2160 on sample.c, src/main.c, src/document.c and
- * src/render_vk.c is 2530 glyphs at 3840x2160 (src/main.c); 1280x800 uses 364.
- * The previous 16384 was ~6.5x the worst observed frame. 8192 keeps a 2.4x
- * margin over the worst case while still covering a full 4K viewport plus the
- * picker overlay, and halves the glyph vertex ring (3.00 -> 1.50 MiB) and the
- * DrawList glyph array (768 -> 384 KiB). emit_glyph() already drops quads past
- * the cap rather than overrunning, so an underestimate degrades instead of
- * corrupting. */
-#define QUILL_MAX_GLYPHS    8192u
-#define QUILL_MAX_SOLIDS    4096u
-#define QUILL_TAB_WIDTH     4u
-#define QUILL_ATLAS_SMALL_SIZE 1024u
-#define QUILL_ATLAS_SIZE    2048u
-#define QUILL_FRAMES        1u
-#define QUILL_MAX_CURSORS   256u
-#define QUILL_MAX_REGISTERS 128u
-#define QUILL_REG_CAP       4096u
-#define QUILL_PICKER_RESULTS 1024u
-#define QUILL_PICKER_FILES  20000u
-#define QUILL_MAX_BUFFERS   64u
-/* Reusable clipboard buffer. Copy/paste stages through this instead of
- * malloc/free on every operation, so yanking or pasting does not touch the
- * heap (and therefore has no allocator latency) for any reasonably-sized
- * selection. A single copy larger than this cap falls back to one malloc. */
-#define QUILL_CLIPBOARD_CAP 262144u /* 256 KiB */
-/* VFX quad budget and per-mode particle cap.
- *
- * These are coupled: the old pair (MAX_VFX 4096, VFX_POOL 512) could not
- * coexist, because 11 trail modes x 512 particles = 5632 particles can be
- * alive at once while the draw list holds only 4096 quads. With several modes
- * enabled at once the list saturated and emit_vfx() silently discarded the
- * remainder, which is why multi-mode VFX looked like it was "not working" --
- * whole modes vanished, whichever happened to be rendered last.
- *
- * 256 particles per mode still covers a fast cursor sweep (a sweep of N cells
- * spawns ~N * density particles, capped at 256 per update, and they decay), and
- * 11 x 256 = 2816 fits inside 4096 with room for the 6 highlight modes.
- * The static assert below keeps the two from drifting apart again. */
-#define QUILL_MAX_VFX       4096u
-#define QUILL_VFX_POOL      256u
-
-/* Cursor VFX bits. Neovide's six modes plus Quill extras. Multiple bits may
- * be enabled at once, matching Neovide's mode-list behavior. */
-#define VFX_NONE       0u
-#define VFX_RAILGUN    (1u << 0)
-#define VFX_TORPEDO    (1u << 1)
-#define VFX_PIXIEDUST  (1u << 2)
-#define VFX_SONICBOOM  (1u << 3)
-#define VFX_RIPPLE     (1u << 4)
-#define VFX_WIREFRAME  (1u << 5)
-#define VFX_COMET      (1u << 6)
-#define VFX_EMBER      (1u << 7)
-#define VFX_AURORA     (1u << 8)
-#define VFX_GLITCH     (1u << 9)
-#define VFX_PULSE      (1u << 10)
-#define VFX_SNOW       (1u << 11)
-#define VFX_CONFETTI   (1u << 12)
-#define VFX_SPARK      (1u << 13)
-#define VFX_SMOKE      (1u << 14)
-#define VFX_SHOCKWAVE  (1u << 15)
-#define VFX_HALO       (1u << 16)
-
-#define VFX_TRAIL_COUNT 11u
-#define VFX_HL_COUNT    6u
-
-/* Trail + highlight quads must fit the draw list, or modes get culled. */
-#if (VFX_TRAIL_COUNT * QUILL_VFX_POOL + VFX_HL_COUNT) > QUILL_MAX_VFX
-#error "VFX particle pool exceeds the quad budget: modes will be silently dropped"
-#endif
-
-typedef enum QMode
-{
-    QMODE_NORMAL = 0,
-    QMODE_INSERT,
-    QMODE_VISUAL,
-    QMODE_VISUAL_LINE,
-    QMODE_VISUAL_BLOCK
-} QMode;
-
-/* sRGB 0xRRGGBBAA; converted to linear before upload. */
-/* Overlay layer buffers, defined in quill.h next to the other caps because
- * DrawList (frame.h) is what stores them. Keep in sync with QUILL_MAX_SOLIDS /
- * QUILL_MAX_GLYPHS: an overlay is never larger than a full frame. */
-#define QUILL_MAX_OVERLAY_SOLIDS 1024u
-#define QUILL_MAX_OVERLAY_GLYPHS 8192u
-
-typedef struct QuillTheme
-{
-    uint32_t bg, fg, gutter_bg, gutter_fg, line_hl, selection, search, cursor;
-    uint32_t status_bg, status_fg, accent;
-    uint32_t syntax[16];
-} QuillTheme;
-
-enum
-{
-    QC_DEFAULT = 0, QC_KEYWORD, QC_FUNCTION, QC_STRING, QC_COMMENT,
-    QC_NUMBER, QC_TYPE, QC_VARIABLE, QC_OPERATOR, QC_PUNCTUATION,
-    QC_PROPERTY, QC_CONSTANT, QC_ATTRIBUTE, QC_LABEL, QC_ESCAPE, QC_ERROR
-};
-
-/* Active palette; loadable at runtime via theme.h (defaults to Noir). */
-extern QuillTheme QUILL_THEME;
-
-static inline float quill_srgb_to_linear(float c)
-{
-    /* Avoid a libm dependency: pow(x, 2.4) is x^2 * x^(2/5), computed by
-     * Newton iterations for the fifth root. */
-    float x, z, y;
-    int i;
-    if (c <= 0.0f) return 0.0f;
-    if (c >= 1.0f) return 1.0f;
-    if (c <= 0.04045f) return c / 12.92f;
-    x = (c + 0.055f) / 1.055f;
-    z = x * x;
-    y = 1.0f - 0.5f * (1.0f - x);
-    for (i = 0; i < 8; ++i)
-    {
-        float y2 = y * y;
-        y = (4.0f * y + z / (y2 * y2)) / 5.0f;
-    }
-    return z * y;
-}
-
-static inline void quill_color_linear(uint32_t rgba, float out[4])
-{
-    out[0] = quill_srgb_to_linear((float)((rgba >> 24) & 255u) / 255.0f);
-    out[1] = quill_srgb_to_linear((float)((rgba >> 16) & 255u) / 255.0f);
-    out[2] = quill_srgb_to_linear((float)((rgba >> 8) & 255u) / 255.0f);
-    out[3] = (float)(rgba & 255u) / 255.0f;
-}
-
-static inline float quill_fabsf(float x) { return x < 0.0f ? -x : x; }
-
-static inline float quill_floorf(float x)
-{
-    long i = (long)x;
-    if (x < 0.0f && (float)i != x) return (float)(i - 1);
-    return (float)i;
-}
-
-static inline float quill_ceilf(float x)
-{
-    long i = (long)x;
-    if (x > 0.0f && (float)i != x) return (float)(i + 1);
-    return (float)i;
-}
-
-static inline float quill_roundf(float x)
-{
-    return x >= 0.0f ? quill_floorf(x + 0.5f) : quill_ceilf(x - 0.5f);
-}
-
-static inline float quill_sqrtf(float x)
-{
-    float reduced, y;
-    int i;
-    if (x <= 0.0f) return 0.0f;
-    /* Range-reduce to [1,4) by factors of four, then Newton on sqrt. */
-    reduced = x;
-    y = x;
-    while (y >= 4.0f) { y *= 0.25f; reduced *= 0.25f; }
-    while (y < 1.0f) { y *= 4.0f; reduced *= 4.0f; }
-    y = 0.5f * (1.0f + y);
-    for (i = 0; i < 7; ++i) y = 0.5f * (y + reduced / y);
-    while (x >= 4.0f) { y *= 2.0f; x *= 0.25f; }
-    while (x < 1.0f) { y *= 0.5f; x *= 4.0f; }
-    return y;
-}
-
-/* Return free heap pages to the OS after initialization-heavy phases. */
-static inline void quill_trim_allocator(void)
-{
-#if defined(__linux__)
-    mallopt(M_TRIM_THRESHOLD, 64 * 1024);
-    mallopt(M_TOP_PAD, 0);
-    (void)malloc_trim(0);
-#endif
-}
-
-/* UTF-8 helpers: offsets are byte offsets. */
-static inline uint32_t quill_utf8_next(const uint8_t* s, uint32_t len, uint32_t i)
-{
-    uint32_t n = 1u;
-    if (i >= len) return len;
-    if ((s[i] & 0xE0u) == 0xC0u) n = 2u;
-    else if ((s[i] & 0xF0u) == 0xE0u) n = 3u;
-    else if ((s[i] & 0xF8u) == 0xF0u) n = 4u;
-    return i + n <= len ? i + n : len;
-}
-
-static inline uint32_t quill_utf8_prev(const uint8_t* s, uint32_t len, uint32_t i)
-{
-    if (i == 0u || i > len) return 0u;
-    --i;
-    while (i > 0u && (s[i] & 0xC0u) == 0x80u)
-        --i;
-    return i;
-}
-
-static inline float quill_cosf(float x)
-{
-    /* Small cosine approximation for cursor blink; avoid libm. */
-    const float TWO_PI = 6.28318530718f;
-    float x2;
-    if (x > 3.14159265f) x -= TWO_PI;
-    if (x < -3.14159265f) x += TWO_PI;
-    if (x > 1.57079633f) return -quill_cosf(x - 3.14159265f);
-    if (x < -1.57079633f) return -quill_cosf(x + 3.14159265f);
-    x2 = x * x;
-    return 1.0f + x2 * (-0.5f + x2 * (1.0f / 24.0f + x2 * (-1.0f / 720.0f + x2 * (1.0f / 40320.0f))));
-}
-
-static inline float quill_exp_neg(float x)
-{
-    float r, r2, p;
-    if (x <= 0.0f) return 1.0f;
-    if (x > 12.0f) return 0.0f;
-    r = x / 16.0f;
-    r2 = r * r;
-    p = 1.0f - r + r2 * 0.5f - r2 * r * (1.0f / 6.0f) + r2 * r2 * (1.0f / 24.0f) - r2 * r2 * r * (1.0f / 120.0f);
-    p *= p; p *= p; p *= p; p *= p;
-    return p;
-}
-
-/* Critically damped spring step used by Neovide-style motion.
- * length_ms is the approximate settling time; 0 snaps. */
-static inline void quill_spring_step(float* x, float* v, float target,
-                                     float dt, float length_ms)
-{
-    float omega, e, delta, temp;
-    if (length_ms <= 0.0f || dt <= 0.0f)
-    {
-        *x = target;
-        *v = 0.0f;
-        return;
-    }
-    if (dt > 0.05f) dt = 0.05f;
-    omega = 6.28318530718f / (length_ms * 0.001f);
-    e = quill_exp_neg(omega * dt);
-    delta = *x - target;
-    temp = (*v + omega * delta) * dt;
-    *x = target + (delta + temp) * e;
-    *v = (*v - omega * temp) * e;
-}
-
-#endif /* QUILL_H */
-#ifndef QUILL_CONFIG_H
-#define QUILL_CONFIG_H
-
-
-typedef enum MotionStyle { MOTION_EASE = 0, MOTION_LINEAR, MOTION_INSTANT } MotionStyle;
-typedef enum BackgroundFit { BG_FIT_COVER = 0, BG_FIT_CONTAIN, BG_FIT_STRETCH } BackgroundFit;
-
-#define QUILL_BG_PATH 512u
-
-typedef struct MotionConfig
-{
-    MotionStyle style;
-    uint32_t    scroll_ms;
-    uint32_t    cursor_ms;
-    uint32_t    blink_ms;
-    uint32_t    picker_ms;
-    uint32_t    scroll_far_lines;
-    float       trail_size;
-    bool        smooth_blink;
-    bool        animate_insert;
-    /* Faint vertical rules at each indent stop. Pure chrome, drawn behind the
-     * text, so it never changes glyph or cursor geometry. */
-    bool        indent_guides;
-    uint32_t    vfx_modes;
-    float       vfx_opacity;
-    float       vfx_lifetime;
-    float       vfx_highlight_lifetime;
-    float       vfx_density;
-    float       vfx_speed;
-    float       vfx_phase;
-    float       vfx_curl;
-    bool        reduced_motion;
-    /* Dramatic camera: pins the cursor at a lead point of the viewport and
-     * springs the view toward it instead of scrolling the minimum distance to
-     * keep the cursor on screen. Off by default, and the only cost when off is
-     * one predictable branch per frame -- no extra draw calls, primitives or
-     * allocations. lead_x/lead_y are viewport fractions (0..0.5), dramatic_ms
-     * is the spring length. */
-    bool        dramatic;
-    float       dramatic_lead_x;
-    float       dramatic_lead_y;
-    uint32_t    dramatic_ms;
-    /* Appearance. Defaults are the zero-cost path: no image, opacity 1. */
-    char        background_image[QUILL_BG_PATH];
-    BackgroundFit background_fit;
-    float       editor_opacity;
-    /* Wallpaper readability: 0 keeps the image untouched (the default), 1 is
-     * black. Vignette darkens the screen edges on top of that. */
-    float       background_dim;
-    float       background_vignette;
-    /* Whole-window opacity: 1 keeps the window opaque (the default). Below 1
-     * the compositor blends the editor with the desktop; requires a
-     * compositor that advertises PRE_MULTIPLIED (Wayland does). */
-    float       window_opacity;
-    /* Theme: palette file; empty keeps the built-in Noir. */
-    char        theme[QUILL_BG_PATH];
-    /* Session: reopen last buffers + cursor/scroll on launch. */
-    bool        session_restore;
-    char        session_file[QUILL_BG_PATH];
-    /* Auto-save buffer when leaving Insert mode (Esc, operator, etc). */
-    bool        auto_save_on_mode_change;
-    /* Auto-save buffer when switching to a different buffer. */
-    bool        auto_save_on_buffer_switch;
-} MotionConfig;
-
-void config_defaults(MotionConfig* cfg);
-void config_load_file(MotionConfig* cfg, const char* path);
-
-/* Path used when the user did not pass --config: a ./mu.conf or ./quill.conf
- * in the current directory, else $XDG_CONFIG_HOME/mu/mu.conf, else
- * $XDG_CONFIG_HOME/mu/quill.conf (with ~/.config standing in for an unset
- * XDG_CONFIG_HOME). Returns "mu.conf" when none exists, so a missing default
- * stays quiet. */
-const char* config_default_path(void);
-
-/* Expand a leading ~, resolve a relative path against `base_dir`, and confirm
- * the file is readable. Returns false if it cannot be resolved. */
-bool config_resolve_path(const char* in, const char* base_dir, char* out, size_t cap);
-
-#endif
-#ifndef QUILL_THEME_H
-#define QUILL_THEME_H
-
-
-/* The active palette. Starts as the built-in Noir; a theme file
- * can override any subset of keys. Reading it costs the same as the old
- * compile-time constant, so themes add no per-frame overhead. */
-extern QuillTheme QUILL_THEME;
-
-/* Restore the built-in palette. */
-void theme_reset(void);
-
-/* Load a palette file into QUILL_THEME. Keys that are absent keep the
- * built-in default. NULL/empty path just resets to the default. Returns
- * false only if a non-empty path could not be opened. */
-bool theme_load_file(const char* path);
-
-#endif
-#ifndef QUILL_SYNTAX_H
-#define QUILL_SYNTAX_H
-
-#include <tree_sitter/api.h>
-
-typedef struct HighlightSpan
-{
-    uint32_t start, end;
-    uint8_t  color;
-    uint8_t  pad[3];
-} HighlightSpan;
-
-typedef struct Syntax Syntax;
-
-Syntax* syntax_create_for_path(const char* path);
-void syntax_destroy(Syntax* s);
-void syntax_reset(Syntax* s);
-const char* syntax_name(const Syntax* s);
-void syntax_edit(Syntax* s, uint32_t start_byte, uint32_t old_end_byte,
-                 uint32_t new_end_byte, TSPoint start_point,
-                 TSPoint old_end_point, TSPoint new_end_point);
-bool syntax_parse(Syntax* s, mu_quill* q);
-uint32_t syntax_highlight(Syntax* s, mu_quill* q, uint32_t start_byte,
-                          uint32_t end_byte, HighlightSpan* out, uint32_t cap);
-
-
-typedef struct QuillSymbol
-{
-    uint32_t line, offset;
-    char     name[128];
-    uint8_t  kind; /* 1 function, 2 type, 3 method, 4 variable, 5 module */
-    uint8_t  pad[3];
-} QuillSymbol;
-
-uint32_t syntax_symbols(Syntax* s, mu_quill* q, QuillSymbol* out, uint32_t cap);
-
-#endif
-#ifndef QUILL_SYNTAX_QUERIES_H
-#define QUILL_SYNTAX_QUERIES_H
-extern const char quill_query_c[];
-extern const char quill_query_json[];
-extern const char quill_query_rust[];
-extern const char quill_query_python[];
-extern const char quill_query_javascript[];
-#endif
-#ifndef QUILL_DOCUMENT_H
-#define QUILL_DOCUMENT_H
-
-#include <tree_sitter/api.h>
-
-typedef struct Syntax Syntax;
-
-typedef struct UndoOp
-{
-    uint32_t off, old_len, new_len;
-    uint32_t old_pay, new_pay;
-    uint32_t anchor_before, cursor_before;
-    uint32_t anchor_after, cursor_after;
-    uint64_t time_ms;
-    uint32_t group;
-} UndoOp;
-
-typedef struct Document
-{
-    mu_quill        q;
-    mu_vm_arena     payload;
-    mu_small_vec    undo;
-    mu_small_vec    redo;
-    UndoOp          undo_inline[64];
-    UndoOp          redo_inline[64];
-    uint32_t        anchor, cursor;
-    uint32_t        prefer_col;
-    /* Per-buffer view state, saved/restored on buffer switch and by session
-     * restore. Zero-initialized by doc_init. */
-    float           view_top;
-    float           scroll_x;
-    char            path[512];
-    bool            dirty;
-    uint64_t        version;
-    Syntax*         syntax;
-    uint32_t        active_group;
-    uint32_t        group_counter;
-} Document;
-
-bool doc_init(Document* d, size_t reserve_bytes);
-void doc_destroy(Document* d);
-bool doc_load_file(Document* d, const char* path);
-bool doc_save_file(Document* d, const char* path);
-bool doc_set_text(Document* d, const char* text, uint32_t len);
-
-uint32_t doc_sel_start(const Document* d);
-uint32_t doc_sel_end(const Document* d);
-void doc_set_cursor(Document* d, uint32_t off, bool extend);
-void doc_select_all(Document* d);
-void doc_move_line(Document* d, int delta, bool extend);
-void doc_move_col(Document* d, int delta, bool extend);
-void doc_move_word(Document* d, int delta, bool extend);
-void doc_home(Document* d, bool extend);
-void doc_end(Document* d, bool extend);
-
-bool doc_replace(Document* d, uint32_t off, uint32_t len,
-                 const char* text, uint32_t nlen, uint64_t now_ms);
-bool doc_insert(Document* d, uint32_t off, const char* text, uint32_t nlen, uint64_t now_ms);
-bool doc_erase(Document* d, uint32_t off, uint32_t len, uint64_t now_ms);
-bool doc_undo(Document* d);
-bool doc_redo(Document* d);
-void doc_begin_group(Document* d);
-void doc_end_group(Document* d);
-
-TSPoint doc_point(Document* d, uint32_t off);
-void doc_attach_syntax(Document* d, Syntax* s);
-
-#endif
-#ifndef QUILL_SEARCH_H
-#define QUILL_SEARCH_H
-
-
-typedef struct SearchRange { uint32_t start, end; } SearchRange;
-
-void quill_word_range(Document* d, uint32_t off, uint32_t* start, uint32_t* end);
-bool quill_find(Document* d, const char* query, uint32_t from, int dir,
-                uint32_t* start, uint32_t* end);
-uint32_t quill_find_all(Document* d, const char* query, uint32_t start, uint32_t end,
-                        SearchRange* out, uint32_t cap);
-bool quill_smartcase(const char* query);
-
-#endif
-#ifndef QUILL_SELECTION_SET_H
-#define QUILL_SELECTION_SET_H
-
-
-typedef struct SelCursor
-{
-    uint32_t anchor, head, prefer_col;
-    float    anim_x, anim_y;
-    uint64_t anim_start;
-    bool     anim_valid;
-} SelCursor;
-
-typedef struct SelectionSet
-{
-    SelCursor c[QUILL_MAX_CURSORS];
-    uint32_t  count;
-    uint32_t  primary;
-} SelectionSet;
-
-void ss_init(SelectionSet* ss);
-void ss_single(SelectionSet* ss, uint32_t off);
-void ss_from_doc(SelectionSet* ss, const Document* d);
-void ss_sync_doc(const SelectionSet* ss, Document* d);
-void ss_normalize(SelectionSet* ss);
-void ss_add(SelectionSet* ss, uint32_t anchor, uint32_t head);
-void ss_remove_last(SelectionSet* ss);
-void ss_collapse_primary(SelectionSet* ss);
-SelCursor* ss_primary(SelectionSet* ss);
-const SelCursor* ss_primary_const(const SelectionSet* ss);
-uint32_t ss_min(const SelCursor* c);
-uint32_t ss_max(const SelCursor* c);
-void ss_word_at(SelectionSet* ss, Document* d, uint32_t off);
-bool ss_add_next(SelectionSet* ss, Document* d);
-bool ss_add_all(SelectionSet* ss, Document* d, uint32_t range_start, uint32_t range_end);
-bool ss_replace_all(SelectionSet* ss, Document* d, const char* text, uint32_t len, uint64_t now);
-
-#endif
-#ifndef QUILL_FONT_H
-#define QUILL_FONT_H
-
-
-typedef struct ShapedGlyph
-{
-    uint32_t glyph;
-    uint32_t cluster;   /* original byte offset in the line */
-    float    x_offset;
-    float    y_offset;
-    float    x_advance;
-    uint16_t face;
-    uint16_t pad;
-} ShapedGlyph;
-
-typedef struct AtlasEntry
-{
-    uint64_t key;
-    uint32_t x, y, w, h;
-    int16_t  left, top;
-    uint16_t pad;
-} AtlasEntry;
-
-typedef struct DirtyRect
-{
-    uint32_t x, y, w, h;
-} DirtyRect;
-
-typedef struct FontSystem FontSystem;
-
-FontSystem* font_create(uint32_t size_px, uint32_t scale);
-void font_destroy(FontSystem* fs);
-void font_set_size(FontSystem* fs, uint32_t size_px, uint32_t scale);
-uint32_t font_size(const FontSystem* fs);
-float font_line_height(const FontSystem* fs);
-float font_baseline(const FontSystem* fs);
-float font_advance(const FontSystem* fs);
-
-/* Returns cached shaped glyphs; cluster values are original byte offsets.
- * Tabs are expanded to spaces with tab_width; the cache key includes the
- * original bytes so edits invalidate naturally. */
-uint32_t font_shape_line(FontSystem* fs, const uint8_t* text, uint32_t len,
-                         uint32_t tab_width, const ShapedGlyph** out);
-float font_line_x_for_byte(const ShapedGlyph* g, uint32_t n, uint32_t byte);
-
-/* Atlas access for the renderer. */
-const AtlasEntry* font_atlas_get(FontSystem* fs, uint16_t face, uint32_t glyph,
-                                 uint32_t phase);
-uint32_t font_atlas_width(const FontSystem* fs);
-uint32_t font_atlas_height(const FontSystem* fs);
-const uint8_t* font_atlas_pixels(const FontSystem* fs);
-uint32_t font_atlas_dirty_count(const FontSystem* fs);
-const DirtyRect* font_atlas_dirty(const FontSystem* fs);
-void font_atlas_clear_dirty(FontSystem* fs);
-uint32_t font_atlas_generation(const FontSystem* fs);
-
-#endif
-#ifndef QUILL_MODAL_H
-#define QUILL_MODAL_H
-
-
-struct GLFWwindow;
-
-typedef enum QRequest
-{
-    QREQ_NONE = 0,
-    QREQ_PICKER_FILES, QREQ_PICKER_BUFFERS, QREQ_PICKER_GREP, QREQ_PICKER_GREP_WORD,
-    QREQ_PICKER_SYMBOLS, QREQ_PICKER_PROJECT_SYMBOLS, QREQ_PICKER_RECENT,
-    QREQ_PICKER_COMMANDS, QREQ_PICKER_KEYMAPS, QREQ_PICKER_HELP,
-    QREQ_SEARCH_FWD, QREQ_SEARCH_REV,
-    QREQ_SAVE, QREQ_QUIT, QREQ_TOGGLE_LINE_NUMBERS,
-    QREQ_ZOOM_IN, QREQ_ZOOM_OUT,
-    QREQ_SCROLL_CENTER, QREQ_SCROLL_TOP, QREQ_SCROLL_BOTTOM, QREQ_CYCLE_VFX,
-    QREQ_TERMINAL
-} QRequest;
-
-typedef struct DotChange
-{
-    char     keys[256];
-    uint32_t len;
-    bool     recording_insert;
-    bool     replaying;
-} DotChange;
-
-typedef struct ModalState
-{
-    QMode    mode;
-    uint32_t count;
-    int      op;
-    int      pending;
-    int      reg;
-    int      case_op;
-    int      last_find_char, last_find_dir, last_find_till;
-    /* Motion key that terminated the last operator, kept so '.' can record and
-     * replay "operator+motion" instead of a bare operator. 0 = linewise (dd/cc). */
-    int      op_motion_char;
-    uint32_t op_motion_count;
-    uint32_t block_anchor;
-    char     search[256];
-    int      search_dir;
-    QRequest request;
-    DotChange dot;
-    char     reg_data[QUILL_MAX_REGISTERS][QUILL_REG_CAP];
-    uint32_t reg_len[QUILL_MAX_REGISTERS];
-    bool     reg_linewise[QUILL_MAX_REGISTERS];
-    struct GLFWwindow* window;
-    /* Auto-save buffer when leaving Insert mode (config: auto_save_on_mode_change). */
-    bool     auto_save_on_mode_change;
-} ModalState;
-
-void modal_init(ModalState* m);
-bool modal_key(ModalState* m, Document* d, SelectionSet* ss, int key, int mods, uint64_t now);
-bool modal_char(ModalState* m, Document* d, SelectionSet* ss, unsigned int cp, uint64_t now);
-bool modal_printable(ModalState* m, Document* d, SelectionSet* ss, unsigned int cp, uint64_t now);
-bool modal_wants_char(const ModalState* m);
-void modal_scroll(ModalState* m, Document* d, SelectionSet* ss, int lines, uint32_t visible_rows);
-const char* modal_mode_name(const ModalState* m);
-void modal_search_set(ModalState* m, const char* query, int dir);
-bool modal_search_next(ModalState* m, Document* d, SelectionSet* ss, int dir);
-void modal_enter_insert(ModalState* m, Document* d, SelectionSet* ss, int how, uint64_t now);
-void modal_escape(ModalState* m, Document* d, SelectionSet* ss);
-
-#endif
-#ifndef QUILL_FRAME_H
-#define QUILL_FRAME_H
-
-
-typedef struct SolidQuad
-{
-    float x, y, w, h;
-    float r, g, b, a;
-    /* Corner radius in pixels. 0 keeps the quad pixel-exact (the original
-     * behaviour, still used for text highlights and the cursor); > 0 turns on
-     * the rounded-rect SDF with a one-pixel anti-aliased edge, used for
-     * floating panels. */
-    float radius;
-} SolidQuad;
-
-typedef struct VfxQuad
-{
-    float x, y, w, h;
-    float r, g, b, a;
-    float shape, stroke, soft, pad;
-} VfxQuad;
-
-typedef struct GlyphQuad
-{
-    float x, y, w, h;
-    float u0, v0, u1, v1;
-    float r, g, b, a;
-} GlyphQuad;
-
-typedef struct DrawList
-{
-    SolidQuad solids[QUILL_MAX_SOLIDS];
-    uint32_t  nsolids;
-    GlyphQuad glyphs[QUILL_MAX_GLYPHS];
-    uint32_t  nglyphs;
-    VfxQuad   vfx[QUILL_MAX_VFX];
-    uint32_t  nvfx;
-    uint32_t  overflow;
-
-    /* Overlay layer (picker, search prompt). See frame_overlay_begin(). Stored
-     * inline rather than malloc'd so there is no per-frame allocation. */
-    SolidQuad ov_solids[QUILL_MAX_OVERLAY_SOLIDS];
-    GlyphQuad ov_glyphs[QUILL_MAX_OVERLAY_GLYPHS];
-    uint32_t  nov_solids;
-    uint32_t  nov_glyphs;
-    bool      in_overlay;
-} DrawList;
-
-typedef struct LineLayout
-{
-    uint32_t line;
-    uint32_t offset;
-    uint32_t len;
-    uint32_t nglyphs;
-    float    y;
-    const ShapedGlyph* glyphs;
-} LineLayout;
-
-#define QUILL_CURSOR_TRAIL 8u
-
-typedef struct CursorAnim
-{
-    float    x, y, w, h;
-    float    vx, vy, vw, vh;
-    uint64_t last_ms;
-    bool     valid;
-    /* Logical (line, col) target of the previous frame, used to tell a real
-     * cursor move from the pixel change caused by smooth scrolling. */
-    uint32_t target_line, target_col;
-    bool     target_valid;
-    float    trail_x[QUILL_CURSOR_TRAIL];
-    float    trail_y[QUILL_CURSOR_TRAIL];
-    float    trail_w[QUILL_CURSOR_TRAIL];
-    float    trail_h[QUILL_CURSOR_TRAIL];
-    uint64_t trail_t[QUILL_CURSOR_TRAIL];
-    uint32_t trail_head, trail_count;
-} CursorAnim;
-
-typedef struct FrameParams
-{
-    uint32_t width, height;
-    uint32_t top_line;
-    float    scroll_x;
-    float    scroll_y_offset;
-    uint32_t tab_width;
-    bool     line_numbers;
-    const SelectionSet* selections;
-    const ModalState*   modal;
-    const char*         search_query;
-    uint64_t            now_ms;
-    /* High-resolution frame delta in seconds.  When zero (harnesses that only
-     * set now_ms) the animation falls back to the millisecond clock. */
-    float               dt;
-    uint32_t            cursor_ms;
-    const MotionConfig* motion;
-    CursorAnim*         cursor_anim;
-    struct VfxState*    vfx;
-    float               blink_alpha;
-    bool*               animating;
-} FrameParams;
-
-typedef struct FrameScratch
-{
-    HighlightSpan spans[QUILL_MAX_SPANS];
-    uint8_t       color[QUILL_MAX_LINE];
-    uint8_t       line[QUILL_MAX_LINE];
-    char          status[512];
-} FrameScratch;
-
-void frame_build(Document* d, FontSystem* fs, const FrameParams* p,
-                 DrawList* dl, FrameScratch* scratch,
-                 LineLayout* layouts, uint32_t* nlayouts);
-uint32_t frame_hit_test(const FrameParams* p, const LineLayout* layouts,
-                        uint32_t nlayouts, float line_height, float gutter,
-                        float x, float y, Document* d);
-
-
-/* Overlay layering.
- *
- * The renderer draws the whole frame in three batches -- every solid quad,
- * then every glyph quad, then every VFX quad -- so a primitive appended to the
- * DrawList does NOT paint on top of primitives of a different kind that were
- * appended earlier. Anything drawn after frame_build() (the picker, the search
- * prompt) would otherwise have its panel painted *underneath* all editor
- * glyphs, which is what made the picker unreadable: editor text showed through
- * the panel because the panel was simply behind it.
- *
- * frame_overlay_begin() starts a new layer: the base layer is copied out and
- * the list is emptied, so the overlay's solids and glyphs are both emitted
- * after every base-layer primitive and therefore composite on top. The layer
- * is uploaded and drawn after the base batch. */
-void frame_overlay_begin(DrawList* dl);
-void frame_overlay_end(DrawList* dl);
-
-void frame_rect(DrawList* dl, float x, float y, float w, float h, const float c[4]);
-/* Rounded variant for floating surfaces (panels, prompts). radius is clamped
- * to half the smaller side; 0 is equivalent to frame_rect(). */
-void frame_rect_rounded(DrawList* dl, float x, float y, float w, float h,
-                        const float c[4], float radius);
-void frame_text(FontSystem* fs, DrawList* dl, const char* text, uint32_t len,
-                float x, float baseline_y, const float c[4], float clip_x1);
-
-#endif
-#ifndef QUILL_BUFFERS_H
-#define QUILL_BUFFERS_H
-
-
-typedef struct BufferManager
-{
-    Document* docs[QUILL_MAX_BUFFERS];
-    uint32_t  count;
-    uint32_t  current;
-    char      recent[QUILL_MAX_BUFFERS][512];
-    uint32_t  nrecent;
-} BufferManager;
-
-void bm_init(BufferManager* bm);
-void bm_destroy(BufferManager* bm);
-Document* bm_current(BufferManager* bm);
-Document* bm_open(BufferManager* bm, const char* path);
-bool bm_switch(BufferManager* bm, uint32_t idx);
-bool bm_close(BufferManager* bm, uint32_t idx);
-void bm_touch_recent(BufferManager* bm, const char* path);
-
-#endif
-#ifndef QUILL_RENDER_VK_H
-#define QUILL_RENDER_VK_H
-
-#include <vulkan/vulkan.h>
-#include <GLFW/glfw3.h>
-
-struct GLFWwindow;
-
-typedef struct VkRenderCreateInfo
-{
-    struct GLFWwindow* window;   /* NULL for headless */
-    uint32_t width, height;
-    bool     headless;
-    bool     validation;
-    /* 1.0 (or 0 / unset) keeps the window opaque; < 1 asks the compositor to
-     * blend the window with whatever is behind it. Requires
-     * VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_KHR, which Wayland advertises. */
-    float    window_opacity;
-} VkRenderCreateInfo;
-
-typedef struct VkRenderer VkRenderer;
-
-VkRenderer* vk_render_create(const VkRenderCreateInfo* info);
-void vk_render_destroy(VkRenderer* r);
-/* Optional background image. NULL/empty/"none" disables and frees the
- * texture. Returns false if the image could not be loaded (renderer keeps
- * running without a background). */
-bool vk_render_set_background(VkRenderer* r, const char* path, BackgroundFit fit);
-
-/* Wallpaper readability controls: dim (0..1) darkens the image, vignette
- * (0..1) darkens its edges. Both default to 0 = untouched. Applies to the
- * next frame; no effect while no image is loaded. */
-void vk_render_set_background_style(VkRenderer* r, float dim, float vignette);
-/* Clamped whole-window opacity actually in use (0.2 .. 1.0, 1 = opaque). */
-float vk_render_window_opacity(const VkRenderer* r);
-bool vk_render_resize(VkRenderer* r, uint32_t width, uint32_t height);
-bool vk_render_frame(VkRenderer* r, const DrawList* dl, FontSystem* fs);
-bool vk_render_screenshot(VkRenderer* r, const char* path);
-uint32_t vk_render_width(const VkRenderer* r);
-uint32_t vk_render_height(const VkRenderer* r);
-const char* vk_render_device_name(const VkRenderer* r);
-
-#endif
-#ifndef QUILL_PICKER_H
-#define QUILL_PICKER_H
-
-#include <pthread.h>
-
-typedef enum PickerSource
-{
-    PSRC_FILES = 0, PSRC_BUFFERS, PSRC_GREP, PSRC_SYMBOLS, PSRC_PROJECT_SYMBOLS,
-    PSRC_RECENT, PSRC_COMMANDS, PSRC_KEYMAPS, PSRC_HELP
-} PickerSource;
-
-typedef struct PickerItem
-{
-    char     label[256];
-    char     path[512];
-    uint32_t line;
-    uint32_t offset;
-    int32_t  score;
-    uint8_t  kind;
-    uint8_t  pad[3];
-} PickerItem;
-
-typedef struct Picker
-{
-    bool         open;
-    bool         accepted;
-    PickerSource source;
-    char         query[256];
-    uint32_t     query_len;
-    uint32_t     selected;
-    uint32_t     count;
-    PickerItem   items[QUILL_PICKER_RESULTS];
-    PickerItem   base[QUILL_PICKER_RESULTS];
-    uint32_t     base_count;
-    PickerItem   result;
-    char         preview[4096];
-    Document*    doc;
-    char         root[512];
-
-    pthread_mutex_t mu;
-    pthread_cond_t  cv;
-    pthread_t       thread;
-    bool            thread_started;
-    bool            thread_run;
-    bool            job_pending;
-    bool            job_done;
-    uint32_t        generation;
-    uint32_t        job_gen;
-    PickerSource    job_source;
-    char            job_query[256];
-    PickerItem      job_items[QUILL_PICKER_RESULTS];
-    uint32_t        job_count;
-} Picker;
-
-void picker_init(Picker* p, Document* doc, const char* root);
-void picker_destroy(Picker* p);
-void picker_set_doc(Picker* p, Document* doc);
-void picker_open(Picker* p, PickerSource src);
-void picker_open_query(Picker* p, PickerSource src, const char* query);
-void picker_open_items(Picker* p, PickerSource src, const PickerItem* items, uint32_t n);
-void picker_close(Picker* p);
-void picker_poll(Picker* p);
-bool picker_key(Picker* p, int key, int mods);
-void picker_char(Picker* p, unsigned int cp);
-const PickerItem* picker_selected(const Picker* p);
-void picker_render(const Picker* p, FontSystem* fs, DrawList* dl, uint32_t width, uint32_t height,
-                   float editor_opacity);
-int picker_fuzzy_score(const char* query, const char* text);
-int picker_hit_test(const Picker* p, uint32_t width, uint32_t height,
-                    float font_line_height, float x, float y);
-
-#endif
-#ifndef QUILL_SESSION_H
-#define QUILL_SESSION_H
-
-
-/* Persist the open buffers (path + cursor/anchor + scroll) so the next launch
- * can restore them. Only named, on-disk buffers are saved; the current
- * buffer's live view must be flushed into its Document before calling. */
-bool session_save(const char* path, const BufferManager* bm);
-
-/* Reopen the saved buffers into bm and restore their cursor/anchor/scroll.
- * Sets bm->current to the saved active buffer. Missing files are skipped.
- * Returns the number of buffers restored (0 if no session). */
-uint32_t session_load(const char* path, BufferManager* bm);
-
-#endif
-#ifndef QUILL_TERMINAL_H
-#define QUILL_TERMINAL_H
-
-
-/* Integrated terminal: a PTY-backed shell/command whose output is parsed by
- * the vendored libvterm into a cell grid and drawn with the editor's own
- * font/draw-list pipeline. No graphics protocols (kitty/sixel) — text only.
- *
- * Data layout: a flat row-major TermCell grid (AoS; every field is read per
- * cell during render) plus a fixed scrollback ring. All buffers are allocated
- * at create/resize time, never in the frame. */
-
-typedef struct Terminal Terminal;
-
-/* Spawn $SHELL (or a login shell) on a new PTY sized cols x rows. NULL on
- * failure. The child is reaped automatically when it exits. */
-Terminal* terminal_create(uint32_t cols, uint32_t rows);
-void      terminal_destroy(Terminal* t);
-
-/* Resize the grid and tell the child (TIOCSWINSZ). Clears scrollback. */
-void terminal_resize(Terminal* t, uint32_t cols, uint32_t rows);
-
-/* Non-blocking: drain PTY output into libvterm, refresh the grid, reap the
- * child. Returns true if a redraw is needed. Call once per loop iteration
- * while a terminal is visible. */
-bool terminal_poll(Terminal* t);
-
-/* Input. terminal_send_char takes a layout-produced codepoint (char callback).
- * terminal_send_key takes a GLFW key code + GLFW modifier bits (key callback)
- * and encodes it via libvterm (arrows, Ctrl/Alt chords, function keys, ...). */
-void terminal_send_char(Terminal* t, uint32_t codepoint);
-void terminal_send_key(Terminal* t, int glfw_key, int glfw_mods);
-/* Paste UTF-8 clipboard text, using bracketed paste when enabled by the
- * application running in the terminal. Newlines are encoded as Return. */
-void terminal_paste(Terminal* t, const char* utf8, size_t len);
-
-/* Mouse selection in viewport cell coordinates. The returned selection text
- * is UTF-8, allocated with MU_MALLOC; the caller owns and must MU_FREE it. */
-void terminal_select_start(Terminal* t, uint32_t row, uint32_t col);
-void terminal_select_extend(Terminal* t, uint32_t row, uint32_t col);
-void terminal_select_clear(Terminal* t);
-bool terminal_has_selection(const Terminal* t);
-char* terminal_selection_text(const Terminal* t);
-
-/* Scroll the viewport through the scrollback ring: positive = up (into
- * history), negative = down (toward live). Clamped to available history. */
-void terminal_scroll(Terminal* t, int lines);
-/* Handle mouse wheel or touchpad scroll event. Dispatches to mouse reporting or
- * arrow keys if the alternate screen is active; otherwise scrolls history. */
-void terminal_scroll_wheel(Terminal* t, int lines);
-bool terminal_is_altscreen(const Terminal* t);
-
-/* Render the grid (or a scrollback window) into dl over the pixel rect. */
-void terminal_render(Terminal* t, FontSystem* fs, DrawList* dl,
-                     float x, float y, float w, float h);
-
-bool        terminal_exited(const Terminal* t);
-const char* terminal_title(const Terminal* t);
-uint32_t    terminal_cols(const Terminal* t);
-uint32_t    terminal_rows(const Terminal* t);
-bool        terminal_scrolled(const Terminal* t);
-
-/* Read a live-screen cell (codepoint / 0xRRGGBB fg). For tests & tooling. */
-uint32_t    terminal_cell_cp(const Terminal* t, uint32_t row, uint32_t col);
-uint32_t    terminal_cell_fg(const Terminal* t, uint32_t row, uint32_t col);
-/* Codepoint at the current viewport position (honors the scroll offset). */
-uint32_t    terminal_view_cp(const Terminal* t, uint32_t row, uint32_t col);
-
-#endif
-#ifndef QUILL_VFX_H
-#define QUILL_VFX_H
-
-
-/* Homogeneous particle pools: one pool per trail mode, so the hot update and
- * render loops never branch on a per-particle mode flag. Dead particles are
- * swap-removed; count is existence. */
-typedef struct VfxPool
-{
-    float    x[QUILL_VFX_POOL], y[QUILL_VFX_POOL];
-    float    vx[QUILL_VFX_POOL], vy[QUILL_VFX_POOL];
-    float    rot[QUILL_VFX_POOL], life[QUILL_VFX_POOL];
-    float    size[QUILL_VFX_POOL];
-    float    cr[QUILL_VFX_POOL], cg[QUILL_VFX_POOL], cb[QUILL_VFX_POOL];
-    uint32_t count;
-    float    remainder;
-    float    prev_x, prev_y;
-    bool     prev_valid;
-    uint64_t rng;
-} VfxPool;
-
-typedef struct VfxHighlight
-{
-    float cx, cy, t;
-    bool  active;
-} VfxHighlight;
-
-typedef struct VfxState
-{
-    VfxPool      trail[VFX_TRAIL_COUNT]; /* railgun torpedo pixiedust comet ember aurora glitch snow confetti spark smoke */
-    VfxHighlight hl[VFX_HL_COUNT];       /* sonicboom ripple wireframe pulse shockwave halo */
-    float        dest_x, dest_y;
-    bool         dest_valid;
-    /* Set by the frame layer every frame: did the logical cursor/selection
-     * target move?  Highlights restart on that, not on the pixel destination,
-     * which also moves during smooth scrolling and would reset them forever. */
-    bool         move_hint_valid;
-    bool         cursor_moved;
-} VfxState;
-
-uint32_t vfx_parse_modes(const char* s);
-const char* vfx_mode_name(uint32_t bit);
-void vfx_init(VfxState* v);
-void vfx_reset(VfxState* v);
-void vfx_notify_cursor(VfxState* v, bool moved);
-bool vfx_update(VfxState* v, const MotionConfig* cfg, float dt,
-                float dest_x, float dest_y, float w, float h,
-                bool immediate, const float base_lin[4]);
-void vfx_render(const VfxState* v, const MotionConfig* cfg, DrawList* dl,
-                float font_w, float font_h);
-bool vfx_active(const VfxState* v);
-
-#endif
-#ifndef QUILL_PLATFORM_H
-#define QUILL_PLATFORM_H
-
-
-/* vulkan.h first: GLFW declares its Vulkan entry points (glfwCreateWindowSurface,
- * glfwGetPhysicalDevicePresentationSupport) only when VK_VERSION_1_0 is already
- * defined, i.e. when vulkan.h has been seen before glfw3.h. */
-#include <vulkan/vulkan.h>
-#include <GLFW/glfw3.h>
-#include <mu/mu_input.h>
-
-/* Thin platform layer over GLFW + mu_lib's mu_input.
- *
- * Quill owns the GLFW window lifecycle (creation, Vulkan surface, destroy,
- * terminate). The platform layer adopts that window and drives a mu_input
- * state so input can be queried platform-free (mu_input_key_down(Platform*,
- * MU_KEY_W) etc.) instead of scattering raw GLFW key/scancode checks through
- * the editor. GLFW callbacks still own immediate input (app_on_key, the char
- * callback for layout-aware text, ...); the platform layer is fed from those
- * callbacks via platform_push_key() and refreshed each frame by platform_poll().
- */
-typedef struct Platform
-{
-    GLFWwindow   *window;
-    MuInputState  state;
-    MuInputMap    map;
-    MuInputActions actions;
-    uint8_t       pad_prev[MU_INPUT_MAX_PADS][MU_INPUT_PAD_BUTTONS];
-    uint8_t       pad_of_jid[GLFW_JOYSTICK_LAST + 1];
-    uint64_t      now_ns; /* single clock reading for this poll (P0-3) */
-} Platform;
-
-/* Adopt an already-created GLFWwindow. Quill remains the window owner. */
-bool platform_init(Platform *p, GLFWwindow *window);
-void platform_destroy(Platform *p);
-GLFWwindow *platform_window(const Platform *p);
-bool platform_should_close(const Platform *p);
-void platform_request_close(Platform *p);
-
-/* Pump OS events, refresh mouse/gamepad state, then begin+resolve the input
- * frame. Call once per main-loop iteration (after the frame's wait). */
-void platform_poll(Platform *p);
-
-/* Feed one GLFW key edge into the mu_input state. Called from the GLFW key
- * callback so mu_input keys stay current without platform owning callbacks. */
-void platform_push_key(Platform *p, uint32_t scancode, bool down);
-
-bool platform_key_down(const Platform *p, MuKey key);
-bool platform_key_pressed(const Platform *p, MuKey key);
-bool platform_key_released(const Platform *p, MuKey key);
-bool platform_mouse_down(const Platform *p, MuMouseButton button);
-bool platform_mouse_pressed(const Platform *p, MuMouseButton button);
-bool platform_mouse_released(const Platform *p, MuMouseButton button);
-
-/* Create a Vulkan surface on the adopted window. */
-bool platform_create_surface(const Platform *p, VkInstance instance,
-                             VkSurfaceKHR *out_surface);
-
-#endif /* QUILL_PLATFORM_H */
-
-#include <stdio.h>
-#include <unistd.h>
+#include "quill.h"
 
 void config_defaults(MotionConfig* cfg)
 {
@@ -1608,605 +470,8 @@ bool theme_load_file(const char* path)
     fclose(f);
     return true;
 }
-/* Generated from third_party/<lang>/highlights.scm. Do not edit. */
 
-const char quill_query_c[] =
-"; C highlights for Quill. Avoids #match\? predicates (the vendored Tree-sitter\n"
-"; C API does not evaluate them), so semantic captures are explicit.\n"
-"\n"
-"(identifier) @variable\n"
-"\n"
-"\"break\" @keyword\n"
-"\"case\" @keyword\n"
-"\"const\" @keyword\n"
-"\"continue\" @keyword\n"
-"\"default\" @keyword\n"
-"\"do\" @keyword\n"
-"\"else\" @keyword\n"
-"\"enum\" @keyword\n"
-"\"extern\" @keyword\n"
-"\"for\" @keyword\n"
-"\"if\" @keyword\n"
-"\"inline\" @keyword\n"
-"\"return\" @keyword\n"
-"\"sizeof\" @keyword\n"
-"\"static\" @keyword\n"
-"\"struct\" @keyword\n"
-"\"switch\" @keyword\n"
-"\"typedef\" @keyword\n"
-"\"union\" @keyword\n"
-"\"volatile\" @keyword\n"
-"\"while\" @keyword\n"
-"\n"
-"\"#define\" @keyword\n"
-"\"#elif\" @keyword\n"
-"\"#else\" @keyword\n"
-"\"#endif\" @keyword\n"
-"\"#if\" @keyword\n"
-"\"#ifdef\" @keyword\n"
-"\"#ifndef\" @keyword\n"
-"\"#include\" @keyword\n"
-"(preproc_directive) @keyword\n"
-"\n"
-"\"--\" @operator\n"
-"\"-\" @operator\n"
-"\"-=\" @operator\n"
-"\"->\" @operator\n"
-"\"=\" @operator\n"
-"\"!=\" @operator\n"
-"\"*\" @operator\n"
-"\"&\" @operator\n"
-"\"&&\" @operator\n"
-"\"+\" @operator\n"
-"\"++\" @operator\n"
-"\"+=\" @operator\n"
-"\"<\" @operator\n"
-"\"==\" @operator\n"
-"\">\" @operator\n"
-"\"||\" @operator\n"
-"\"/\" @operator\n"
-"\"/=\" @operator\n"
-"\"%\" @operator\n"
-"\"%=\" @operator\n"
-"\"<<\" @operator\n"
-"\">>\" @operator\n"
-"\"<<=\" @operator\n"
-"\">>=\" @operator\n"
-"\"^\" @operator\n"
-"\"^=\" @operator\n"
-"\"|\" @operator\n"
-"\"|=\" @operator\n"
-"\"~\" @operator\n"
-"\"!\" @operator\n"
-"\"\?\" @operator\n"
-"\":\" @operator\n"
-"\n"
-"\".\" @delimiter\n"
-"\",\" @delimiter\n"
-"\";\" @delimiter\n"
-"\"(\" @punctuation.bracket\n"
-"\")\" @punctuation.bracket\n"
-"\"[\" @punctuation.bracket\n"
-"\"]\" @punctuation.bracket\n"
-"\"{\" @punctuation.bracket\n"
-"\"}\" @punctuation.bracket\n"
-"\n"
-"(string_literal) @string\n"
-"(system_lib_string) @string\n"
-"(char_literal) @string\n"
-"(escape_sequence) @escape\n"
-"\n"
-"(null) @constant\n"
-"(number_literal) @number\n"
-"\n"
-"(field_identifier) @property\n"
-"(statement_identifier) @label\n"
-"(type_identifier) @type\n"
-"(primitive_type) @type\n"
-"(sized_type_specifier) @type\n"
-"\n"
-"(call_expression\n"
-"  function: (identifier) @function)\n"
-"(call_expression\n"
-"  function: (field_expression\n"
-"    field: (field_identifier) @function))\n"
-"(function_declarator\n"
-"  declarator: (identifier) @function)\n"
-"(function_declarator\n"
-"  declarator: (pointer_declarator\n"
-"    declarator: (identifier) @function))\n"
-"(preproc_function_def\n"
-"  name: (identifier) @function.special)\n"
-"(preproc_def\n"
-"  name: (identifier) @constant)\n"
-"(enumerator\n"
-"  name: (identifier) @constant)\n"
-"\n"
-"(comment) @comment\n"
-;
-
-const char quill_query_json[] =
-"(pair\n"
-"  key: (_) @string.special.key)\n"
-"\n"
-"(string) @string\n"
-"\n"
-"(number) @number\n"
-"\n"
-"[\n"
-"  (null)\n"
-"  (true)\n"
-"  (false)\n"
-"] @constant.builtin\n"
-"\n"
-"(escape_sequence) @escape\n"
-"\n"
-"(comment) @comment\n"
-;
-
-const char quill_query_rust[] =
-"; Rust highlights for Quill. Predicate-free: the vendored Tree-sitter C API\n"
-"; does not evaluate #match\?/#eq\?, so a predicate-gated pattern would capture\n"
-"; EVERY identifier. Use explicit semantic captures instead; ALL_CAPS constants\n"
-"; are handled by the highlighter's identifier heuristic.\n"
-"\n"
-"(type_identifier) @type\n"
-"(primitive_type) @type.builtin\n"
-"(field_identifier) @property\n"
-"\n"
-"; Base identifier capture (variables, bindings, references).\n"
-"(identifier) @variable\n"
-"\n"
-"; Enum variants are constants.\n"
-"(enum_variant name: (identifier) @constant)\n"
-"\n"
-"; Qualified names in struct patterns are types/constructors.\n"
-"(struct_pattern\n"
-"  type: (scoped_type_identifier\n"
-"    name: (type_identifier) @type))\n"
-"\n"
-"; Function calls\n"
-"\n"
-"(call_expression\n"
-"  function: (identifier) @function)\n"
-"(call_expression\n"
-"  function: (field_expression\n"
-"    field: (field_identifier) @function.method))\n"
-"(call_expression\n"
-"  function: (scoped_identifier\n"
-"    \"::\"\n"
-"    name: (identifier) @function))\n"
-"\n"
-"(generic_function\n"
-"  function: (identifier) @function)\n"
-"(generic_function\n"
-"  function: (scoped_identifier\n"
-"    name: (identifier) @function))\n"
-"(generic_function\n"
-"  function: (field_expression\n"
-"    field: (field_identifier) @function.method))\n"
-"\n"
-"(macro_invocation\n"
-"  macro: (identifier) @function.macro\n"
-"  \"!\" @function.macro)\n"
-"\n"
-"; Function definitions\n"
-"\n"
-"(function_item (identifier) @function)\n"
-"(function_signature_item (identifier) @function)\n"
-"\n"
-"(line_comment) @comment\n"
-"(block_comment) @comment\n"
-"\n"
-"(line_comment (doc_comment)) @comment.documentation\n"
-"(block_comment (doc_comment)) @comment.documentation\n"
-"\n"
-"\"(\" @punctuation.bracket\n"
-"\")\" @punctuation.bracket\n"
-"\"[\" @punctuation.bracket\n"
-"\"]\" @punctuation.bracket\n"
-"\"{\" @punctuation.bracket\n"
-"\"}\" @punctuation.bracket\n"
-"\n"
-"(type_arguments\n"
-"  \"<\" @punctuation.bracket\n"
-"  \">\" @punctuation.bracket)\n"
-"(type_parameters\n"
-"  \"<\" @punctuation.bracket\n"
-"  \">\" @punctuation.bracket)\n"
-"\n"
-"\"::\" @punctuation.delimiter\n"
-"\":\" @punctuation.delimiter\n"
-"\".\" @punctuation.delimiter\n"
-"\",\" @punctuation.delimiter\n"
-"\";\" @punctuation.delimiter\n"
-"\n"
-"(parameter (identifier) @variable.parameter)\n"
-"\n"
-"(lifetime (identifier) @label)\n"
-"\n"
-"\"as\" @keyword\n"
-"\"async\" @keyword\n"
-"\"await\" @keyword\n"
-"\"break\" @keyword\n"
-"\"const\" @keyword\n"
-"\"continue\" @keyword\n"
-"\"default\" @keyword\n"
-"\"dyn\" @keyword\n"
-"\"else\" @keyword\n"
-"\"enum\" @keyword\n"
-"\"extern\" @keyword\n"
-"\"fn\" @keyword\n"
-"\"for\" @keyword\n"
-"\"gen\" @keyword\n"
-"\"if\" @keyword\n"
-"\"impl\" @keyword\n"
-"\"in\" @keyword\n"
-"\"let\" @keyword\n"
-"\"loop\" @keyword\n"
-"\"macro_rules!\" @keyword\n"
-"\"match\" @keyword\n"
-"\"mod\" @keyword\n"
-"\"move\" @keyword\n"
-"\"pub\" @keyword\n"
-"\"raw\" @keyword\n"
-"\"ref\" @keyword\n"
-"\"return\" @keyword\n"
-"\"static\" @keyword\n"
-"\"struct\" @keyword\n"
-"\"trait\" @keyword\n"
-"\"type\" @keyword\n"
-"\"union\" @keyword\n"
-"\"unsafe\" @keyword\n"
-"\"use\" @keyword\n"
-"\"where\" @keyword\n"
-"\"while\" @keyword\n"
-"\"yield\" @keyword\n"
-"(crate) @keyword\n"
-"(mutable_specifier) @keyword\n"
-"(use_list (self) @keyword)\n"
-"(scoped_use_list (self) @keyword)\n"
-"(scoped_identifier (self) @keyword)\n"
-"(super) @keyword\n"
-"\n"
-"(self) @variable.builtin\n"
-"\n"
-"(char_literal) @string\n"
-"(string_literal) @string\n"
-"(raw_string_literal) @string\n"
-"\n"
-"(boolean_literal) @constant.builtin\n"
-"(integer_literal) @number\n"
-"(float_literal) @number\n"
-"\n"
-"(escape_sequence) @escape\n"
-"\n"
-"(attribute_item) @attribute\n"
-"(inner_attribute_item) @attribute\n"
-"\n"
-"\"*\" @operator\n"
-"\"&\" @operator\n"
-"\"'\" @operator\n"
-;
-
-const char quill_query_python[] =
-"; Python highlights for Quill. Predicate-free: the vendored Tree-sitter C API\n"
-"; does not evaluate #match\?, so predicate-gated identifier patterns would\n"
-"; capture EVERY identifier. ALL_CAPS constants are handled by the highlighter's\n"
-"; identifier heuristic; class names are captured explicitly.\n"
-"\n"
-"(identifier) @variable\n"
-"\n"
-"(class_definition name: (identifier) @type)\n"
-"\n"
-"; Function calls\n"
-"\n"
-"(decorator) @function\n"
-"(decorator\n"
-"  (identifier) @function)\n"
-"\n"
-"(call\n"
-"  function: (attribute attribute: (identifier) @function.method))\n"
-"(call\n"
-"  function: (identifier) @function)\n"
-"\n"
-"; Function definitions\n"
-"\n"
-"(function_definition\n"
-"  name: (identifier) @function)\n"
-"\n"
-"(attribute attribute: (identifier) @property)\n"
-"(type (identifier) @type)\n"
-"\n"
-"; Literals\n"
-"\n"
-"[\n"
-"  (none)\n"
-"  (true)\n"
-"  (false)\n"
-"] @constant.builtin\n"
-"\n"
-"[\n"
-"  (integer)\n"
-"  (float)\n"
-"] @number\n"
-"\n"
-"(comment) @comment\n"
-"(string) @string\n"
-"(escape_sequence) @escape\n"
-"\n"
-"(interpolation\n"
-"  \"{\" @punctuation.special\n"
-"  \"}\" @punctuation.special) @embedded\n"
-"\n"
-"[\n"
-"  \"-\"\n"
-"  \"-=\"\n"
-"  \"!=\"\n"
-"  \"*\"\n"
-"  \"**\"\n"
-"  \"**=\"\n"
-"  \"*=\"\n"
-"  \"/\"\n"
-"  \"//\"\n"
-"  \"//=\"\n"
-"  \"/=\"\n"
-"  \"&\"\n"
-"  \"&=\"\n"
-"  \"%\"\n"
-"  \"%=\"\n"
-"  \"^\"\n"
-"  \"^=\"\n"
-"  \"+\"\n"
-"  \"->\"\n"
-"  \"+=\"\n"
-"  \"<\"\n"
-"  \"<<\"\n"
-"  \"<<=\"\n"
-"  \"<=\"\n"
-"  \"<>\"\n"
-"  \"=\"\n"
-"  \":=\"\n"
-"  \"==\"\n"
-"  \">\"\n"
-"  \">=\"\n"
-"  \">>\"\n"
-"  \">>=\"\n"
-"  \"|\"\n"
-"  \"|=\"\n"
-"  \"~\"\n"
-"  \"@=\"\n"
-"  \"and\"\n"
-"  \"in\"\n"
-"  \"is\"\n"
-"  \"not\"\n"
-"  \"or\"\n"
-"  \"is not\"\n"
-"  \"not in\"\n"
-"] @operator\n"
-"\n"
-"[\n"
-"  \"as\"\n"
-"  \"assert\"\n"
-"  \"async\"\n"
-"  \"await\"\n"
-"  \"break\"\n"
-"  \"class\"\n"
-"  \"continue\"\n"
-"  \"def\"\n"
-"  \"del\"\n"
-"  \"elif\"\n"
-"  \"else\"\n"
-"  \"except\"\n"
-"  \"exec\"\n"
-"  \"finally\"\n"
-"  \"for\"\n"
-"  \"from\"\n"
-"  \"global\"\n"
-"  \"if\"\n"
-"  \"import\"\n"
-"  \"lambda\"\n"
-"  \"nonlocal\"\n"
-"  \"pass\"\n"
-"  \"print\"\n"
-"  \"raise\"\n"
-"  \"return\"\n"
-"  \"try\"\n"
-"  \"while\"\n"
-"  \"with\"\n"
-"  \"yield\"\n"
-"  \"match\"\n"
-"  \"case\"\n"
-"] @keyword\n"
-;
-
-const char quill_query_javascript[] =
-"; JavaScript highlights for Quill. Predicate-free: the vendored Tree-sitter C\n"
-"; API does not evaluate #match\?/#eq\?/#is-not\?, so predicate-gated identifier\n"
-"; patterns would capture EVERY identifier (e.g. the #eq\? \"require\" pattern\n"
-"; turned all identifiers into functions). ALL_CAPS constants are handled by the\n"
-"; highlighter's identifier heuristic; classes/constructors are explicit.\n"
-"\n"
-"; Variables\n"
-"(identifier) @variable\n"
-"\n"
-"; Properties\n"
-"(property_identifier) @property\n"
-"\n"
-"; Classes / constructors\n"
-"(class_declaration name: (identifier) @type)\n"
-"(new_expression constructor: (identifier) @type)\n"
-"\n"
-"; Function and method definitions\n"
-"\n"
-"(function_expression\n"
-"  name: (identifier) @function)\n"
-"(function_declaration\n"
-"  name: (identifier) @function)\n"
-"(method_definition\n"
-"  name: (property_identifier) @function.method)\n"
-"\n"
-"(pair\n"
-"  key: (property_identifier) @function.method\n"
-"  value: [(function_expression) (arrow_function)])\n"
-"\n"
-"(assignment_expression\n"
-"  left: (member_expression\n"
-"    property: (property_identifier) @function.method)\n"
-"  right: [(function_expression) (arrow_function)])\n"
-"\n"
-"(variable_declarator\n"
-"  name: (identifier) @function\n"
-"  value: [(function_expression) (arrow_function)])\n"
-"\n"
-"(assignment_expression\n"
-"  left: (identifier) @function\n"
-"  right: [(function_expression) (arrow_function)])\n"
-"\n"
-"; Function and method calls\n"
-"\n"
-"(call_expression\n"
-"  function: (identifier) @function)\n"
-"\n"
-"(call_expression\n"
-"  function: (member_expression\n"
-"    property: (property_identifier) @function.method))\n"
-"\n"
-"; Literals\n"
-"\n"
-"(this) @variable.builtin\n"
-"(super) @variable.builtin\n"
-"\n"
-"[\n"
-"  (true)\n"
-"  (false)\n"
-"  (null)\n"
-"  (undefined)\n"
-"] @constant.builtin\n"
-"\n"
-"(comment) @comment\n"
-"\n"
-"[\n"
-"  (string)\n"
-"  (template_string)\n"
-"] @string\n"
-"\n"
-"(regex) @string.special\n"
-"(number) @number\n"
-"\n"
-"; Tokens\n"
-"\n"
-"[\n"
-"  \";\"\n"
-"  (optional_chain)\n"
-"  \".\"\n"
-"  \",\"\n"
-"] @punctuation.delimiter\n"
-"\n"
-"[\n"
-"  \"-\"\n"
-"  \"--\"\n"
-"  \"-=\"\n"
-"  \"+\"\n"
-"  \"++\"\n"
-"  \"+=\"\n"
-"  \"*\"\n"
-"  \"*=\"\n"
-"  \"**\"\n"
-"  \"**=\"\n"
-"  \"/\"\n"
-"  \"/=\"\n"
-"  \"%\"\n"
-"  \"%=\"\n"
-"  \"<\"\n"
-"  \"<=\"\n"
-"  \"<<\"\n"
-"  \"<<=\"\n"
-"  \"=\"\n"
-"  \"==\"\n"
-"  \"===\"\n"
-"  \"!\"\n"
-"  \"!=\"\n"
-"  \"!==\"\n"
-"  \"=>\"\n"
-"  \">\"\n"
-"  \">=\"\n"
-"  \">>\"\n"
-"  \">>=\"\n"
-"  \">>>\"\n"
-"  \">>>=\"\n"
-"  \"~\"\n"
-"  \"^\"\n"
-"  \"&\"\n"
-"  \"|\"\n"
-"  \"^=\"\n"
-"  \"&=\"\n"
-"  \"|=\"\n"
-"  \"&&\"\n"
-"  \"||\"\n"
-"  \"\?\?\"\n"
-"  \"&&=\"\n"
-"  \"||=\"\n"
-"  \"\?\?=\"\n"
-"] @operator\n"
-"\n"
-"[\n"
-"  \"(\"\n"
-"  \")\"\n"
-"  \"[\"\n"
-"  \"]\"\n"
-"  \"{\"\n"
-"  \"}\"\n"
-"]  @punctuation.bracket\n"
-"\n"
-"(template_substitution\n"
-"  \"${\" @punctuation.special\n"
-"  \"}\" @punctuation.special) @embedded\n"
-"\n"
-"[\n"
-"  \"as\"\n"
-"  \"async\"\n"
-"  \"await\"\n"
-"  \"break\"\n"
-"  \"case\"\n"
-"  \"catch\"\n"
-"  \"class\"\n"
-"  \"const\"\n"
-"  \"continue\"\n"
-"  \"debugger\"\n"
-"  \"default\"\n"
-"  \"delete\"\n"
-"  \"do\"\n"
-"  \"else\"\n"
-"  \"export\"\n"
-"  \"extends\"\n"
-"  \"finally\"\n"
-"  \"for\"\n"
-"  \"from\"\n"
-"  \"function\"\n"
-"  \"get\"\n"
-"  \"if\"\n"
-"  \"import\"\n"
-"  \"in\"\n"
-"  \"instanceof\"\n"
-"  \"let\"\n"
-"  \"new\"\n"
-"  \"of\"\n"
-"  \"return\"\n"
-"  \"set\"\n"
-"  \"static\"\n"
-"  \"switch\"\n"
-"  \"target\"\n"
-"  \"throw\"\n"
-"  \"try\"\n"
-"  \"typeof\"\n"
-"  \"var\"\n"
-"  \"void\"\n"
-"  \"while\"\n"
-"  \"with\"\n"
-"  \"yield\"\n"
-"] @keyword\n"
-;
+#include "syntax_queries.h"
 
 const TSLanguage* tree_sitter_c(void);
 const TSLanguage* tree_sitter_json(void);
@@ -2655,10 +920,31 @@ void doc_attach_syntax(Document* d, Syntax* s)
 
 bool doc_set_text(Document* d, const char* text, uint32_t len)
 {
-    if (d->q.text_len != 0u && !mu_quill_erase(&d->q, 0u, d->q.text_len))
+    mu_quill next;
+    mu_quill old;
+    size_t reserved = mu_quill_reserved(&d->q);
+
+    /* Stage the replacement so allocation failure leaves the current document
+     * and its indexes intact. Keep the existing reserve when it can hold this
+     * document; otherwise leave room for subsequent edits. */
+    if ((uint64_t)len + (4u << 20) > reserved)
+    {
+        uint64_t want = (uint64_t)len + (64u << 20);
+        if (want > SIZE_MAX)
+            return false;
+        reserved = (size_t)want;
+    }
+    if (!mu_quill_init(&next, reserved))
         return false;
-    if (!mu_quill_load(&d->q, text, len))
+    if (!mu_quill_load(&next, text, len))
+    {
+        mu_quill_destroy(&next);
         return false;
+    }
+
+    old = d->q;
+    d->q = next;
+    mu_quill_destroy(&old);
     d->anchor = d->cursor = 0u;
     d->prefer_col = 0u;
     d->dirty = false;
@@ -2678,25 +964,14 @@ bool doc_load_file(Document* d, const char* path)
     char* buf;
     bool ok;
 
+    if (!path || !path[0]) return false;
     f = fopen(path, "rb");
     if (!f) return false;
-    fseek(f, 0, SEEK_END);
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return false; }
     n = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    if (n < 0) { fclose(f); return false; }
-    {
-        size_t reserved = d->q.arena.region.base ? d->q.arena.region.reserved : d->q.fb_size;
-        if ((size_t)n + (4u << 20) > reserved)
-        {
-            size_t new_reserve = (size_t)n + (64u << 20);
-            mu_quill_destroy(&d->q);
-            if (!mu_quill_init(&d->q, new_reserve))
-            {
-                fclose(f);
-                return false;
-            }
-        }
-    }
+    if (n < 0 || (uintmax_t)n > UINT32_MAX ||
+        (uintmax_t)n >= SIZE_MAX || fseek(f, 0, SEEK_SET) != 0)
+    { fclose(f); return false; }
     buf = (char*)MU_MALLOC((size_t)n + 1u);
     if (!buf) { fclose(f); return false; }
     if (fread(buf, 1u, (size_t)n, f) != (size_t)n)
@@ -2891,6 +1166,26 @@ static uint32_t payload_put(Document* d, const char* text, uint32_t len)
     return off;
 }
 
+static TSPoint point_after(TSPoint start, const char* text, uint32_t len)
+{
+    TSPoint p = start;
+    uint32_t i, last = 0u;
+    bool nl = false;
+    if (len == 0u || !text) return p;
+    for (i = 0u; i < len; ++i)
+    {
+        if (text[i] == '\n')
+        {
+            p.row++;
+            last = i + 1u;
+            nl = true;
+        }
+    }
+    if (nl) p.column = len - last;
+    else p.column += len;
+    return p;
+}
+
 static bool perform_edit(Document* d, uint32_t off, uint32_t del_len,
                          const char* ins, uint32_t ins_len, UndoOp* op)
 {
@@ -2901,8 +1196,9 @@ static bool perform_edit(Document* d, uint32_t off, uint32_t del_len,
     if (off > d->q.text_len) off = d->q.text_len;
     if (del_len > d->q.text_len - off) del_len = d->q.text_len - off;
 
-    sp  = doc_point(d, off);
-    oep = doc_point(d, off + del_len);
+    sp = doc_point(d, off);
+    oep = sp;
+    nep = sp;
 
     if (del_len != 0u)
     {
@@ -2910,11 +1206,13 @@ static bool perform_edit(Document* d, uint32_t off, uint32_t del_len,
         if (!old_text) return false;
         if (mu_quill_text(&d->q, off, del_len, old_text) != del_len)
             return false;
+        oep = point_after(sp, old_text, del_len);
     }
     if (ins_len != 0u)
     {
         new_pay = payload_put(d, ins, ins_len);
         if (new_pay == UINT32_MAX) return false;
+        nep = point_after(sp, ins, ins_len);
     }
 
     if (del_len != 0u && !mu_quill_erase(&d->q, off, del_len))
@@ -2922,7 +1220,6 @@ static bool perform_edit(Document* d, uint32_t off, uint32_t del_len,
     if (ins_len != 0u && !mu_quill_insert(&d->q, off, ins, ins_len))
         return false;
 
-    nep = doc_point(d, off + ins_len);
     if (d->syntax)
         syntax_edit(d->syntax, off, off + del_len, off + ins_len, sp, oep, nep);
 
@@ -2959,34 +1256,151 @@ bool doc_replace(Document* d, uint32_t off, uint32_t len,
         return false;
     op.time_ms = now;
 
-    /* Coalesce adjacent single/double byte inserts into one undo step. */
+    /* Coalesce adjacent single/double byte inserts into one undo step.
+     * The payload arena is append-only, so a sequential insert's bytes are
+     * normally contiguous with the previous coalesced run: extend the length
+     * in place instead of copying the whole run (the old copy made typing a
+     * long run O(n^2) in bytes moved and arena space). */
     n = mu_small_vec_count(&d->undo);
-    if (len == 0u && nlen <= 2u && n > 0u && d->active_group == 0u)
+    if (len == 0u && nlen > 0u && nlen <= 2u && n > 0u && d->active_group == 0u)
     {
         top = (UndoOp*)mu_small_vec_at(&d->undo, n - 1u);
         if (top->old_len == 0u && top->off + top->new_len == off &&
             now - top->time_ms < 800u)
         {
-            const char* base = (const char*)mu_vm_arena_base(&d->payload);
-            uint32_t combined_len = top->new_len + nlen;
-            uint32_t pay;
-            char* combined = payload_reserve(d, combined_len, &pay);
-            if (combined)
+            if (top->new_pay + top->new_len == op.new_pay)
             {
-                memcpy(combined, base + top->new_pay, top->new_len);
-                memcpy(combined + top->new_len, text, nlen);
-                top->new_len = combined_len;
-                top->new_pay = pay;
+                top->new_len += nlen;
                 top->anchor_after = op.anchor_after;
                 top->cursor_after = op.cursor_after;
                 top->time_ms = now;
                 mu_small_vec_clear(&d->redo);
                 return true;
             }
+            {
+                const char* base = (const char*)mu_vm_arena_base(&d->payload);
+                uint32_t combined_len = top->new_len + nlen;
+                uint32_t pay;
+                char* combined = payload_reserve(d, combined_len, &pay);
+                if (combined)
+                {
+                    memcpy(combined, base + top->new_pay, top->new_len);
+                    memcpy(combined + top->new_len, text, nlen);
+                    top->new_len = combined_len;
+                    top->new_pay = pay;
+                    top->anchor_after = op.anchor_after;
+                    top->cursor_after = op.cursor_after;
+                    top->time_ms = now;
+                    mu_small_vec_clear(&d->redo);
+                    return true;
+                }
+            }
         }
     }
     mu_small_vec_push(&d->undo, &op);
     mu_small_vec_clear(&d->redo);
+    return true;
+}
+
+static bool doc_replace_many(Document* d, const uint32_t* offs, const uint32_t* lens,
+                             uint32_t n, const char* text, uint32_t tlen, uint64_t now)
+{
+    uint32_t old_pays[QUILL_MAX_CURSORS];
+    TSPoint sps[QUILL_MAX_CURSORS], oeps[QUILL_MAX_CURSORS], neps[QUILL_MAX_CURSORS];
+    mu_quill_edit edits[QUILL_MAX_CURSORS];
+    const char* base;
+    uint32_t k, new_pay = 0u, anchor_before, cursor_before, group;
+
+    if (n == 0u) return true;
+    if (n == 1u) return doc_replace(d, offs[0], lens[0], text, tlen, now);
+    if (n > QUILL_MAX_CURSORS)
+    {
+        doc_begin_group(d);
+        for (k = n; k > 0u; --k)
+        {
+            const uint32_t i = k - 1u;
+            if (!doc_replace(d, offs[i], lens[i], text, tlen, now))
+            {
+                doc_end_group(d);
+                return false;
+            }
+        }
+        doc_end_group(d);
+        return true;
+    }
+    for (k = 0u; k < n; ++k)
+    {
+        if (offs[k] > d->q.text_len || lens[k] > d->q.text_len - offs[k])
+            return false;
+        if (k > 0u && offs[k] < offs[k - 1u] + lens[k - 1u])
+            return false;
+    }
+    if (tlen != 0u)
+    {
+        new_pay = payload_put(d, text, tlen);
+        if (new_pay == UINT32_MAX) return false;
+    }
+    for (k = 0u; k < n; ++k)
+    {
+        if (lens[k] != 0u)
+        {
+            char* p = payload_reserve(d, lens[k], &old_pays[k]);
+            if (!p) return false;
+            if (mu_quill_text(&d->q, offs[k], lens[k], p) != lens[k])
+                return false;
+        }
+        else
+            old_pays[k] = 0u;
+    }
+    base = (const char*)mu_vm_arena_base(&d->payload);
+    for (k = 0u; k < n; ++k)
+    {
+        sps[k] = doc_point(d, offs[k]);
+        oeps[k] = lens[k] ? point_after(sps[k], base + old_pays[k], lens[k]) : sps[k];
+        neps[k] = tlen ? point_after(sps[k], text, tlen) : sps[k];
+        edits[k].off = offs[k];
+        edits[k].del_len = lens[k];
+        edits[k].ins = text;
+        edits[k].ins_len = tlen;
+    }
+    if (d->syntax)
+    {
+        for (k = n; k > 0u; --k)
+        {
+            const uint32_t i = k - 1u;
+            syntax_edit(d->syntax, offs[i], offs[i] + lens[i], offs[i] + tlen,
+                        sps[i], oeps[i], neps[i]);
+        }
+    }
+    if (!mu_quill_apply_edits(&d->q, edits, n))
+        return false;
+    anchor_before = d->anchor;
+    cursor_before = d->cursor;
+    group = d->active_group ? d->active_group : ++d->group_counter;
+    for (k = n; k > 0u; --k)
+    {
+        const uint32_t i = k - 1u;
+        UndoOp op;
+        op.off = offs[i];
+        op.old_len = lens[i];
+        op.new_len = tlen;
+        op.old_pay = old_pays[i];
+        op.new_pay = new_pay;
+        op.anchor_before = anchor_before;
+        op.cursor_before = cursor_before;
+        op.anchor_after = offs[i] + tlen;
+        op.cursor_after = offs[i] + tlen;
+        op.time_ms = now;
+        op.group = group;
+        mu_small_vec_push(&d->undo, &op);
+        anchor_before = op.anchor_after;
+        cursor_before = op.cursor_after;
+    }
+    mu_small_vec_clear(&d->redo);
+    d->anchor = d->cursor = offs[0] + tlen;
+    d->prefer_col = neps[0].column;
+    d->dirty = true;
+    d->version += n;
     return true;
 }
 
@@ -3072,7 +1486,6 @@ void doc_end_group(Document* d)
 {
     d->active_group = 0u;
 }
-#include <ctype.h>
 
 bool quill_smartcase(const char* query)
 {
@@ -3082,22 +1495,20 @@ bool quill_smartcase(const char* query)
     return false;
 }
 
-static bool match_at(const uint8_t* line, uint32_t len, uint32_t at,
-                     const char* q, uint32_t ql, bool cs)
+static inline uint8_t lower_ascii(uint8_t c)
+{
+    return (uint8_t)(c >= 'A' && c <= 'Z' ? c + 32u : c);
+}
+
+static inline bool match_at(const uint8_t* line, uint32_t len, uint32_t at,
+                            const char* q, uint32_t ql, bool cs)
 {
     uint32_t i;
     if (at + ql > len) return false;
-    for (i = 0u; i < ql; ++i)
-    {
-        uint8_t a = line[at + i];
-        uint8_t b = (uint8_t)q[i];
-        if (!cs)
-        {
-            a = (uint8_t)tolower(a);
-            b = (uint8_t)tolower(b);
-        }
-        if (a != b) return false;
-    }
+    if (cs) return memcmp(line + at, q, ql) == 0;
+    if (lower_ascii(line[at]) != lower_ascii((uint8_t)q[0])) return false;
+    for (i = 1u; i < ql; ++i)
+        if (lower_ascii(line[at + i]) != lower_ascii((uint8_t)q[i])) return false;
     return true;
 }
 
@@ -3170,10 +1581,6 @@ bool quill_find(Document* d, const char* query, uint32_t from, int dir,
                         *end = lo + i - 1u + ql;
                         return true;
                     }
-            if (col >= ql && match_at(buf, n, 0u, query, ql, cs) && col > 0u)
-            {
-                /* handled by loop when i==1 */
-            }
         }
         if (dir >= 0) line = (line + 1u) % nlines;
         else line = line == 0u ? nlines - 1u : line - 1u;
@@ -3190,14 +1597,13 @@ uint32_t quill_find_all(Document* d, const char* query, uint32_t start, uint32_t
     mu_quill_view v;
     mu_quill_line l;
     uint8_t buf[QUILL_MAX_LINE];
-    uint32_t nout = 0u, line;
+    uint32_t nout = 0u;
     mu_quill_cursor c;
 
     if (ql == 0u || cap == 0u) return 0u;
     cs = quill_smartcase(query);
     c = mu_quill_offset_to_cursor(&d->q, start);
-    line = c.line;
-    if (!mu_quill_view_start(&d->q, line, &v)) return 0u;
+    if (!mu_quill_view_start(&d->q, c.line, &v)) return 0u;
     while (mu_quill_view_next_text(&d->q, &v, (char*)buf, sizeof buf, &l))
     {
         uint32_t n = l.len < QUILL_MAX_LINE ? l.len : QUILL_MAX_LINE;
@@ -3215,7 +1621,6 @@ uint32_t quill_find_all(Document* d, const char* query, uint32_t start, uint32_t
                 i += ql - 1u;
             }
         }
-        ++line;
     }
     return nout;
 }
@@ -3329,12 +1734,22 @@ void ss_word_at(SelectionSet* ss, Document* d, uint32_t off)
     ss_sync_doc(ss, d);
 }
 
+static bool ss_range_taken(const SelectionSet* ss, uint32_t s, uint32_t e)
+{
+    uint32_t i;
+    for (i = 0u; i < ss->count; ++i)
+        if (s < ss_max(&ss->c[i]) && e > ss_min(&ss->c[i]))
+            return true;
+    return false;
+}
+
 bool ss_add_next(SelectionSet* ss, Document* d)
 {
     SelCursor* p = ss_primary(ss);
     uint32_t a = ss_min(p), b = ss_max(p);
     char query[256];
-    uint32_t len = b - a, s, e;
+    uint32_t len = b - a, s = 0u, e = 0u, from, max_end = 0u, i;
+    uint32_t wrapped = 0u, prev_s = 0u, guard = 0u;
     if (len == 0u)
     {
         ss_word_at(ss, d, p->head);
@@ -3343,13 +1758,102 @@ bool ss_add_next(SelectionSet* ss, Document* d)
     if (len >= sizeof query) return false;
     mu_quill_text(&d->q, a, len, query);
     query[len] = 0;
-    if (!quill_find(d, query, b, 1, &s, &e))
-        if (!quill_find(d, query, 0u, 1, &s, &e))
-            return false;
-    if (s == a && e == b) return false;
-    ss_add(ss, s, e);
-    ss_sync_doc(ss, d);
-    return true;
+    for (i = 0u; i < ss->count; ++i)
+    {
+        uint32_t m = ss_max(&ss->c[i]);
+        if (m > max_end) max_end = m;
+    }
+    from = max_end;
+    for (;;)
+    {
+        if (++guard > 2000000u) return false;
+        if (!quill_find(d, query, from, 1, &s, &e))
+        {
+            if (wrapped) return false;
+            wrapped = 1u;
+            from = 0u;
+            continue;
+        }
+        if (wrapped)
+        {
+            if (s >= max_end || s < prev_s) return false;
+            prev_s = s;
+        }
+        if (!ss_range_taken(ss, s, e))
+        {
+            ss_add(ss, s, e);
+            ss_sync_doc(ss, d);
+            return true;
+        }
+        if (e <= from)
+        {
+            if (wrapped) return false;
+            wrapped = 1u;
+            from = 0u;
+            continue;
+        }
+        from = e;
+    }
+}
+
+bool ss_add_prev(SelectionSet* ss, Document* d)
+{
+    SelCursor* p = ss_primary(ss);
+    uint32_t a = ss_min(p), b = ss_max(p);
+    char query[256];
+    uint32_t len = b - a, s = 0u, e = 0u, from, min_start = d->q.text_len, i;
+    uint32_t wrapped = 0u, prev_s = 0u, guard = 0u;
+    if (len == 0u)
+    {
+        quill_word_range(d, p->head, &a, &b);
+        len = b - a;
+        if (len == 0u || len >= sizeof query) return false;
+        mu_quill_text(&d->q, a, len, query);
+        query[len] = 0;
+        ss_single(ss, b);
+        ss->c[0].anchor = a;
+        ss_sync_doc(ss, d);
+        return ss_add_prev(ss, d);
+    }
+    if (len >= sizeof query) return false;
+    mu_quill_text(&d->q, a, len, query);
+    query[len] = 0;
+    for (i = 0u; i < ss->count; ++i)
+    {
+        uint32_t m = ss_min(&ss->c[i]);
+        if (m < min_start) min_start = m;
+    }
+    from = min_start;
+    for (;;)
+    {
+        if (++guard > 2000000u) return false;
+        if (!quill_find(d, query, from, -1, &s, &e))
+        {
+            if (wrapped) return false;
+            wrapped = 1u;
+            from = d->q.text_len;
+            continue;
+        }
+        if (wrapped)
+        {
+            if (s >= min_start || s > prev_s) return false;
+            prev_s = s;
+        }
+        if (!ss_range_taken(ss, s, e))
+        {
+            ss_add(ss, s, e);
+            ss_sync_doc(ss, d);
+            return true;
+        }
+        if (s >= from)
+        {
+            if (wrapped) return false;
+            wrapped = 1u;
+            from = d->q.text_len;
+            continue;
+        }
+        from = s;
+    }
 }
 
 bool ss_add_all(SelectionSet* ss, Document* d, uint32_t range_start, uint32_t range_end)
@@ -3397,14 +1901,10 @@ bool ss_replace_all(SelectionSet* ss, Document* d, const char* text, uint32_t le
         lens[i] = ss_max(&ss->c[i]) - offs[i];
     }
     doc_begin_group(d);
-    for (i = ss->count; i > 0u; --i)
+    if (!doc_replace_many(d, offs, lens, ss->count, text, len, now))
     {
-        uint32_t k = i - 1u;
-        if (!doc_replace(d, offs[k], lens[k], text, len, now))
-        {
-            doc_end_group(d);
-            return false;
-        }
+        doc_end_group(d);
+        return false;
     }
     doc_end_group(d);
     for (i = 0u; i < ss->count; ++i)
@@ -3419,15 +1919,6 @@ bool ss_replace_all(SelectionSet* ss, Document* d, const char* text, uint32_t le
     return true;
 }
 
-#include <ft2build.h>
-#include FT_FREETYPE_H
-#include <hb.h>
-#include <hb-ft.h>
-#include <math.h>
-#include <dirent.h>
-#include <sys/stat.h>
-#include <strings.h>
-#include <ctype.h>
 
 #define FONT_MAX_FACES   8u
 #define FONT_SHAPE_CAP   8192u
@@ -3474,10 +1965,20 @@ struct FontSystem
 
     uint8_t*      atlas_pixels;
     uint32_t      atlas_size;
+    float         inv_atlas_size;
     AtlasEntry*   entries;
     uint32_t      nentries;
     uint32_t      entry_cap;
     mu_ht_u64_u32_t atlas_map;
+    /* Direct-mapped front cache for the atlas hash map: one lookup per glyph
+     * per frame makes the hash table overhead visible. Entries store the
+     * 1-based index so realloc of `entries` cannot leave stale pointers. */
+    uint64_t        atlas_fast_key[1024];
+    uint32_t        atlas_fast_val[1024];
+    /* Single-byte ASCII shaping cache used by the terminal grid (thousands of
+     * 1-cell shape calls per frame). Invalidated by shape_reset(). */
+    ShapedGlyph     ascii_glyph[128];
+    uint8_t         ascii_valid[128];
     uint32_t        shelf_x, shelf_y, shelf_h;
     uint32_t        generation;
     DirtyRect       dirty[512];
@@ -3716,6 +2217,8 @@ static void atlas_reset(FontSystem* fs)
 {
     memset(fs->atlas_pixels, 0, (size_t)fs->atlas_size * fs->atlas_size);
     fs->nentries = 0u;
+    memset(fs->atlas_fast_key, 0, sizeof fs->atlas_fast_key);
+    memset(fs->atlas_fast_val, 0, sizeof fs->atlas_fast_val);
     fs->shelf_x = fs->shelf_y = fs->shelf_h = 0u;
     fs->generation++;
     mu_ht_u64_u32_clear(&fs->atlas_map);
@@ -3742,6 +2245,7 @@ static bool atlas_upgrade(FontSystem* fs)
     MU_FREE(fs->atlas_pixels);
     fs->atlas_pixels = pixels;
     fs->atlas_size = new_size;
+    fs->inv_atlas_size = 1.0f / (float)new_size;
     fs->generation++;
     fs->ndirty = 1u;
     fs->dirty[0].x = 0u;
@@ -3759,11 +2263,14 @@ static void atlas_init(FontSystem* fs)
      * If the small atlas fills, atlas_upgrade() grows it to 2048x2048,
      * mirroring the old pixels and preserving existing entries. */
     fs->atlas_size = QUILL_ATLAS_SMALL_SIZE;
+    fs->inv_atlas_size = 1.0f / (float)QUILL_ATLAS_SMALL_SIZE;
     fs->nentries = 0u;
     fs->shelf_x = fs->shelf_y = fs->shelf_h = 0u;
     fs->generation = 1u;
     mu_ht_u64_u32_clear(&fs->atlas_map);
     fs->ndirty = 0u;
+    memset(fs->atlas_fast_key, 0, sizeof fs->atlas_fast_key);
+    memset(fs->atlas_fast_val, 0, sizeof fs->atlas_fast_val);
 }
 
 static void shape_reset(FontSystem* fs)
@@ -3771,6 +2278,7 @@ static void shape_reset(FontSystem* fs)
     mu_vm_arena_reset(&fs->shape_arena);
     mu_ht_u64_u32_clear(&fs->shape_map);
     fs->nshapes = 0u;
+    memset(fs->ascii_valid, 0, sizeof fs->ascii_valid);
 }
 
 FontSystem* font_create(uint32_t size_px, uint32_t scale)
@@ -3975,10 +2483,10 @@ static void add_dirty(FontSystem* fs, uint32_t x, uint32_t y, uint32_t w, uint32
     fs->ndirty++;
 }
 
-const AtlasEntry* font_atlas_get(FontSystem* fs, uint16_t face_id, uint32_t glyph,
-                                 uint32_t phase)
+static const AtlasEntry* atlas_fetch_slow(FontSystem* fs, uint16_t face_id,
+                                          uint32_t glyph, uint32_t phase,
+                                          uint64_t key, uint32_t fast_slot)
 {
-    uint64_t key;
     uint32_t* idx;
     AtlasEntry* e;
     FontFace* f;
@@ -3991,13 +2499,14 @@ const AtlasEntry* font_atlas_get(FontSystem* fs, uint16_t face_id, uint32_t glyp
     uint8_t tmp[256 * 256];
     bool color = false;
 
-    if (!fs || face_id >= fs->nfaces) return NULL;
-    phase %= FONT_SUBPIXEL;
-    key = atlas_key(face_id, glyph, font_size(fs), phase);
     idx = mu_ht_u64_u32_get(&fs->atlas_map, key);
     if (idx && *idx != 0u &&
         *idx <= fs->nentries && fs->entries[*idx - 1u].key == key)
+    {
+        fs->atlas_fast_key[fast_slot] = key;
+        fs->atlas_fast_val[fast_slot] = *idx;
         return &fs->entries[*idx - 1u];
+    }
 
     f = &fs->faces[face_id];
     delta.x = (FT_Pos)(phase * 16); /* quarter-pixel in 26.6 */
@@ -4034,6 +2543,8 @@ const AtlasEntry* font_atlas_get(FontSystem* fs, uint16_t face_id, uint32_t glyp
         e->x = ax + 1u; e->y = ay + 1u; e->w = w; e->h = h;
         e->left = 0; e->top = 0;
         mu_ht_u64_u32_put(&fs->atlas_map, key, fs->nentries);
+        fs->atlas_fast_key[fast_slot] = key;
+        fs->atlas_fast_val[fast_slot] = fs->nentries;
         add_dirty(fs, ax, ay, w + 2u, h + 2u);
         return e;
     }
@@ -4087,10 +2598,29 @@ const AtlasEntry* font_atlas_get(FontSystem* fs, uint16_t face_id, uint32_t glyp
         memcpy(dst + (size_t)row * fs->atlas_size, p, w);
     }
     mu_ht_u64_u32_put(&fs->atlas_map, key, fs->nentries);
+    fs->atlas_fast_key[fast_slot] = key;
+    fs->atlas_fast_val[fast_slot] = fs->nentries;
     add_dirty(fs, ax, ay, w + 2u, h + 2u);
     return e;
 }
 
+const AtlasEntry* font_atlas_get(FontSystem* fs, uint16_t face_id, uint32_t glyph,
+                                 uint32_t phase)
+{
+    uint64_t key;
+    uint32_t fast_slot;
+    if (!fs || face_id >= fs->nfaces) return NULL;
+    phase &= FONT_SUBPIXEL - 1u;
+    key = atlas_key(face_id, glyph, fs->size_px * fs->scale, phase);
+    fast_slot = (uint32_t)((key * 11400714819323198485ull) >> 54);
+    if (fs->atlas_fast_key[fast_slot] == key)
+    {
+        uint32_t fi = fs->atlas_fast_val[fast_slot];
+        if (fi != 0u && fi <= fs->nentries && fs->entries[fi - 1u].key == key)
+            return &fs->entries[fi - 1u];
+    }
+    return atlas_fetch_slow(fs, face_id, glyph, phase, key, fast_slot);
+}
 static uint32_t decode_utf8(const uint8_t* s, uint32_t len, uint32_t i, uint32_t* cp)
 {
     uint32_t n = 1u;
@@ -4120,39 +2650,18 @@ static uint16_t face_for_cp(FontSystem* fs, uint32_t cp)
     return 0u;
 }
 
-uint32_t font_shape_line(FontSystem* fs, const uint8_t* text, uint32_t len,
-                         uint32_t tab_width, const ShapedGlyph** out)
+static uint32_t shape_line_build(FontSystem* fs, const uint8_t* text, uint32_t len,
+                                 uint32_t tab_width, uint64_t key,
+                                 const ShapedGlyph** out)
 {
     uint8_t exp[QUILL_MAX_LINE * 2];
     uint32_t map[QUILL_MAX_LINE * 2];
     uint32_t n = 0u, i, col = 0u;
-    uint64_t key;
-    uint32_t* idx;
     ShapeEntry* se;
     ShapedGlyph* glyphs;
     uint32_t count, cap;
     hb_buffer_t* buf = fs->hb_buf;
     uint32_t pos;
-
-    *out = NULL;
-    if (!fs || len == 0u) return 0u;
-    if (len > QUILL_MAX_LINE) len = QUILL_MAX_LINE;
-    if (tab_width == 0u) tab_width = QUILL_TAB_WIDTH;
-
-    key = mu_hash_bytes(text, len, ((uint64_t)font_size(fs) << 32) |
-                                   ((uint64_t)len << 16) | (uint64_t)tab_width);
-    idx = mu_ht_u64_u32_get(&fs->shape_map, key);
-    if (idx && *idx != 0u &&
-        *idx <= fs->nshapes && fs->shapes[*idx - 1u].key == key &&
-        fs->shapes[*idx - 1u].len == len &&
-        fs->shapes[*idx - 1u].tab_width == tab_width &&
-        memcmp((const uint8_t*)mu_vm_arena_base(&fs->shape_arena) +
-                   fs->shapes[*idx - 1u].text_offset, text, len) == 0)
-    {
-        se = &fs->shapes[*idx - 1u];
-        *out = (const ShapedGlyph*)((const uint8_t*)mu_vm_arena_base(&fs->shape_arena) + se->offset);
-        return se->count;
-    }
 
     /* Expand tabs; map each display byte back to its original byte. */
     for (i = 0u; i < len; ++i)
@@ -4224,7 +2733,7 @@ uint32_t font_shape_line(FontSystem* fs, const uint8_t* text, uint32_t len,
                 g->glyph = info[j].codepoint;
                 g->cluster = cluster < n ? map[cluster] : 0u;
                 g->face = face;
-                g->pad = 0u;
+                g->pad = (cp == ' ') ? 1u : 0u;
                 g->x_offset = (float)pp[j].x_offset / 64.0f;
                 g->y_offset = (float)pp[j].y_offset / 64.0f;
                 g->x_advance = (float)pp[j].x_advance / 64.0f;
@@ -4247,6 +2756,9 @@ uint32_t font_shape_line(FontSystem* fs, const uint8_t* text, uint32_t len,
             glyphs[k].x_advance = quill_roundf(pen) - x;
             if (glyphs[k].x_advance < 0.0f)
                 glyphs[k].x_advance = 0.0f;
+            glyphs[k].pad = glyphs[k].cluster < len &&
+                            (text[glyphs[k].cluster] == ' ' ||
+                             text[glyphs[k].cluster] == '\t') ? 1u : 0u;
         }
     }
 
@@ -4270,6 +2782,56 @@ uint32_t font_shape_line(FontSystem* fs, const uint8_t* text, uint32_t len,
     return count;
 }
 
+uint32_t font_shape_line(FontSystem* fs, const uint8_t* text, uint32_t len,
+                         uint32_t tab_width, const ShapedGlyph** out)
+{
+    uint64_t key;
+    uint32_t* idx;
+    ShapeEntry* se;
+    uint32_t count;
+
+    *out = NULL;
+    if (!fs || len == 0u) return 0u;
+    if (len > QUILL_MAX_LINE) len = QUILL_MAX_LINE;
+    if (tab_width == 0u) tab_width = QUILL_TAB_WIDTH;
+    if (len == 1u && text[0] < 0x80u && text[0] != '\t' &&
+        fs->ascii_valid[text[0]])
+    {
+        *out = &fs->ascii_glyph[text[0]];
+        return 1u;
+    }
+
+    key = mu_hash_bytes(text, len, ((uint64_t)font_size(fs) << 32) |
+                                   ((uint64_t)len << 16) | (uint64_t)tab_width);
+    idx = mu_ht_u64_u32_get(&fs->shape_map, key);
+    if (idx && *idx != 0u &&
+        *idx <= fs->nshapes && fs->shapes[*idx - 1u].key == key &&
+        fs->shapes[*idx - 1u].len == len &&
+        fs->shapes[*idx - 1u].tab_width == tab_width &&
+        memcmp((const uint8_t*)mu_vm_arena_base(&fs->shape_arena) +
+                   fs->shapes[*idx - 1u].text_offset, text, len) == 0)
+    {
+        se = &fs->shapes[*idx - 1u];
+        *out = (const ShapedGlyph*)((const uint8_t*)mu_vm_arena_base(&fs->shape_arena) + se->offset);
+        if (len == 1u && text[0] < 0x80u && text[0] != '\t' && se->count == 1u)
+        {
+            fs->ascii_glyph[text[0]] = *(*out);
+            fs->ascii_valid[text[0]] = 1u;
+            *out = &fs->ascii_glyph[text[0]];
+        }
+        return se->count;
+    }
+
+    count = shape_line_build(fs, text, len, tab_width, key, out);
+    if (len == 1u && text[0] < 0x80u && text[0] != '\t' && count == 1u)
+    {
+        fs->ascii_glyph[text[0]] = **out;
+        fs->ascii_valid[text[0]] = 1u;
+        *out = &fs->ascii_glyph[text[0]];
+    }
+    return count;
+}
+
 float font_line_x_for_byte(const ShapedGlyph* g, uint32_t n, uint32_t byte)
 {
     float pen = 0.0f;
@@ -4282,8 +2844,6 @@ float font_line_x_for_byte(const ShapedGlyph* g, uint32_t n, uint32_t byte)
     }
     return pen;
 }
-#include <GLFW/glfw3.h>
-#include <ctype.h>
 
 static uint32_t count_or(const ModalState* m, uint32_t def)
 {
@@ -4487,36 +3047,63 @@ static uint32_t find_char(Document* d, uint32_t off, int ch, int dir, int till, 
 
 static uint32_t match_bracket(Document* d, uint32_t off)
 {
-    uint8_t ch;
-    int dir = 0, depth = 0;
+    uint8_t ch, close;
+    int dir, depth = 0;
     uint32_t i;
     if (off >= d->q.text_len) return off;
     mu_quill_text(&d->q, off, 1u, (char*)&ch);
     switch (ch)
     {
-    case '(': dir = 1; break; case ')': dir = -1; break;
-    case '[': dir = 1; break; case ']': dir = -1; break;
-    case '{': dir = 1; break; case '}': dir = -1; break;
+    case '(': dir = 1; close = ')'; break;
+    case ')': dir = -1; close = '('; break;
+    case '[': dir = 1; close = ']'; break;
+    case ']': dir = -1; close = '['; break;
+    case '{': dir = 1; close = '}'; break;
+    case '}': dir = -1; close = '{'; break;
     default: return off;
     }
-    for (i = off; i < d->q.text_len; )
+    /* Scan in blocks rather than one mu_quill_text() call per byte: bracket
+     * matching can walk a whole file, and the chunk lookup is the expensive
+     * part. */
     {
-        uint8_t c;
-        mu_quill_text(&d->q, i, 1u, (char*)&c);
+        uint8_t buf[1024];
         if (dir > 0)
         {
-            if (c == ch) depth++;
-            else if ((ch == '(' && c == ')') || (ch == '[' && c == ']') || (ch == '{' && c == '}')) depth--;
-            if (depth == 0) return i;
-            i++;
+            i = off;
+            while (i < d->q.text_len)
+            {
+                uint32_t n = d->q.text_len - i;
+                uint32_t k;
+                if (n > sizeof buf) n = sizeof buf;
+                mu_quill_text(&d->q, i, n, (char*)buf);
+                for (k = 0u; k < n; ++k)
+                {
+                    uint8_t c = buf[k];
+                    if (c == ch) depth++;
+                    else if (c == close) depth--;
+                    if (depth == 0) return i + k;
+                }
+                i += n;
+            }
         }
         else
         {
-            if (c == ch) depth++;
-            else if ((ch == ')' && c == '(') || (ch == ']' && c == '[') || (ch == '}' && c == '{')) depth--;
-            if (depth == 0) return i;
-            if (i == 0u) break;
-            i--;
+            i = off + 1u;
+            while (i > 0u)
+            {
+                uint32_t n = i > sizeof buf ? (uint32_t)sizeof buf : i;
+                uint32_t start = i - n, k;
+                mu_quill_text(&d->q, start, n, (char*)buf);
+                k = n;
+                while (k > 0u)
+                {
+                    uint8_t c = buf[--k];
+                    if (c == ch) depth++;
+                    else if (c == close) depth--;
+                    if (depth == 0) return start + k;
+                }
+                i = start;
+            }
         }
     }
     return off;
@@ -5083,7 +3670,8 @@ static void comment_ranges(Document* d, SelectionSet* ss, uint32_t* starts, uint
     if (plen == 0u) return;
     for (i = 0u; i < n; ++i)
     {
-        uint32_t a = line_no(d, starts[i]), b = line_no(d, ends[i]);
+        uint32_t a = line_no(d, starts[i]);
+        uint32_t b = line_no(d, ends[i] > starts[i] ? ends[i] - 1u : ends[i]);
         for (j = a; j <= b; ++j)
         {
             uint32_t k, dup = 0u;
@@ -5523,11 +4111,7 @@ bool modal_wants_char(const ModalState* m)
 bool modal_char(ModalState* m, Document* d, SelectionSet* ss, unsigned int cp, uint64_t now)
 {
     char utf8[4];
-    uint32_t n = 0u;
-    if (cp < 0x80u) utf8[n++] = (char)cp;
-    else if (cp < 0x800u) { utf8[n++] = (char)(0xC0u | (cp >> 6)); utf8[n++] = (char)(0x80u | (cp & 63)); }
-    else if (cp < 0x10000u) { utf8[n++] = (char)(0xE0u | (cp >> 12)); utf8[n++] = (char)(0x80u | ((cp >> 6) & 63)); utf8[n++] = (char)(0x80u | (cp & 63)); }
-    else { utf8[n++] = (char)(0xF0u | (cp >> 18)); utf8[n++] = (char)(0x80u | ((cp >> 12) & 63)); utf8[n++] = (char)(0x80u | ((cp >> 6) & 63)); utf8[n++] = (char)(0x80u | (cp & 63)); }
+    uint32_t n = quill_utf8_encode(cp, utf8);
 
     if (m->pending == 'r') { replace_char(m, d, ss, (int)cp, now); return true; }
     if (m->pending == 'f' || m->pending == 'F' || m->pending == 't' || m->pending == 'T')
@@ -5603,6 +4187,7 @@ static bool modal_key_ch(ModalState* m, Document* d, SelectionSet* ss,
 {
     bool ctrl = (mods & GLFW_MOD_CONTROL) != 0;
     bool alt = (mods & GLFW_MOD_ALT) != 0;
+    bool shift = (mods & GLFW_MOD_SHIFT) != 0;
     uint32_t i;
 
     m->request = QREQ_NONE;
@@ -5695,12 +4280,29 @@ static bool modal_key_ch(ModalState* m, Document* d, SelectionSet* ss,
 
     if (ctrl && key == GLFW_KEY_N && !alt)
     {
+        if (shift) ss_add_prev(ss, d);
+        else ss_add_next(ss, d);
+        return true;
+    }
+    if (ctrl && alt && key == GLFW_KEY_N)
+    {
         ss_add_next(ss, d);
         return true;
     }
     if (ctrl && alt && key == GLFW_KEY_P)
     {
         ss_remove_last(ss);
+        ss_sync_doc(ss, d);
+        return true;
+    }
+    if (ctrl && alt && key == GLFW_KEY_A)
+    {
+        ss_add_all(ss, d, 0u, 0u);
+        return true;
+    }
+    if (ctrl && alt && key == GLFW_KEY_C)
+    {
+        ss_collapse_primary(ss);
         ss_sync_doc(ss, d);
         return true;
     }
@@ -5733,6 +4335,7 @@ static bool modal_key_ch(ModalState* m, Document* d, SelectionSet* ss,
          * selection) under the cursor instead of opening an empty prompt. */
         m->pending = 0;
         if (ch == 'w') m->request = QREQ_PICKER_GREP_WORD;
+        else if (ch == 'r') m->request = QREQ_SEARCH_REPLACE;
         return true;
     }
     if (m->pending == 3)
@@ -6186,14 +4789,14 @@ static void emit_glyph(DrawList* dl, float x, float y, const AtlasEntry* e,
     GlyphQuad* q;
     uint32_t*  n;
     GlyphQuad* arr;
-    uint32_t atlas_w, atlas_h;
+    float inv;
     if (!e || e->w == 0u || e->h == 0u) return;
     /* Read the atlas size *now*: font_atlas_get() can grow the atlas while a
      * frame is being built, and UVs computed with the previous size sample the
-     * wrong region. */
-    atlas_w = font_atlas_width(fs);
-    atlas_h = font_atlas_height(fs);
-    if (atlas_w == 0u || atlas_h == 0u) return;
+     * wrong region. atlas_size is always a power of two, so multiplying by the
+     * reciprocal is exact and avoids four divisions per glyph. */
+    inv = fs->inv_atlas_size;
+    if (inv == 0.0f) return;
     if (dl->in_overlay)
     {
         n = &dl->nov_glyphs;
@@ -6208,10 +4811,10 @@ static void emit_glyph(DrawList* dl, float x, float y, const AtlasEntry* e,
     }
     q = &arr[(*n)++];
     q->x = x; q->y = y; q->w = (float)e->w; q->h = (float)e->h;
-    q->u0 = (float)e->x / (float)atlas_w;
-    q->v0 = (float)e->y / (float)atlas_h;
-    q->u1 = (float)(e->x + e->w) / (float)atlas_w;
-    q->v1 = (float)(e->y + e->h) / (float)atlas_h;
+    q->u0 = (float)e->x * inv;
+    q->v0 = (float)e->y * inv;
+    q->u1 = (float)(e->x + e->w) * inv;
+    q->v1 = (float)(e->y + e->h) * inv;
     q->r = c[0]; q->g = c[1]; q->b = c[2]; q->a = c[3];
 }
 
@@ -6225,18 +4828,19 @@ static void emit_shaped(DrawList* dl, FontSystem* fs, const ShapedGlyph* g,
     for (i = 0u; i < n; ++i)
     {
         const AtlasEntry* e;
-        float gx, gy;
+        float gx, gy, px, fpx, frac;
         uint8_t ci;
         uint32_t phase;
-        float frac;
-        e = NULL;
-        frac = (x + g[i].x_offset - scroll_x) - quill_floorf(x + g[i].x_offset - scroll_x);
-        phase = (uint32_t)(frac * 4.0f) % 4u;
+        if (g[i].pad) continue; /* whitespace: zero ink */
+        px = x + g[i].x_offset - scroll_x;
+        fpx = quill_floorf(px);
+        frac = px - fpx;
+        phase = (uint32_t)(frac * 4.0f) & 3u;
         e = font_atlas_get(fs, g[i].face, g[i].glyph, phase);
         if (!e) continue;
         if (e->w <= 1u && e->h <= 1u && e->left == 0 && e->top == 0)
-            continue; /* zero-ink space */
-        gx = quill_floorf(x + g[i].x_offset - scroll_x) + (float)e->left;
+            continue; /* zero-ink (e.g. tab-expanded space) */
+        gx = fpx + (float)e->left;
         gy = baseline_y - (float)e->top - g[i].y_offset;
         if (gx + (float)e->w < clip_x0 || gx > clip_x1)
             continue;
@@ -6264,14 +4868,16 @@ void frame_build(Document* d, FontSystem* fs, const FrameParams* p,
 {
     float lin[16][4];
     float bg[4], fg[4], gut_bg[4], gut_fg[4], line_hl[4], sel[4], cur[4];
-    float st_bg[4], st_fg[4], accent[4], guide[4];
-    bool guides;
+    float st_bg[4], st_fg[4], accent[4], guide[4], match[4];
+    bool guides, has_search, search_cs = false;
+    uint32_t search_ql = 0u;
     float lh, base, adv, pad, gutter, text_x, status_h, text_h, op;
     uint32_t rows, i, digits, nlines, cursor_line, cursor_col;
     uint32_t nsp = 0u;
     mu_quill_view view;
     mu_quill_cursor cc;
     uint32_t nl = 0u;
+    uint32_t sel_a[QUILL_MAX_CURSORS], sel_b[QUILL_MAX_CURSORS], nsel = 0u;
     SelectionSet fallback;
     const SelectionSet* ss = p->selections;
     const SelCursor* prim;
@@ -6352,6 +4958,22 @@ void frame_build(Document* d, FontSystem* fs, const FrameParams* p,
         fallback.c[0].anchor = d->anchor;
         fallback.c[0].head = d->cursor;
         ss = &fallback;
+    }
+    has_search = p->search_query && p->search_query[0];
+    if (has_search)
+    {
+        search_ql = (uint32_t)strlen(p->search_query);
+        search_cs = quill_smartcase(p->search_query);
+        quill_color_linear(QUILL_THEME.search, match);
+        match[3] *= op;
+    }
+    nsel = ss->count < QUILL_MAX_CURSORS ? ss->count : QUILL_MAX_CURSORS;
+    for (i = 0u; i < nsel; ++i)
+    {
+        uint32_t a = ss_min(&ss->c[i]), b = ss_max(&ss->c[i]);
+        if (p->modal && p->modal->mode == QMODE_VISUAL && b < d->q.text_len) b++;
+        sel_a[i] = a;
+        sel_b[i] = b;
     }
     prim = &ss->c[ss->primary < ss->count ? ss->primary : 0u];
     cc = mu_quill_offset_to_cursor(&d->q, prim->head);
@@ -6446,38 +5068,38 @@ void frame_build(Document* d, FontSystem* fs, const FrameParams* p,
             }
         }
 
-        /* Search matches behind selection. */
-        if (p->search_query && p->search_query[0] && len > 0u)
+        /* Search matches behind selection. Scan the already-loaded line text
+         * instead of re-descending the document and re-reading it per line. */
+        if (has_search && len > 0u && search_ql > 0u)
         {
-            SearchRange matches[64];
-            uint32_t nm = quill_find_all(d, p->search_query, l.offset, l.offset + len, matches, 64u), mi;
-            float match[4];
-            quill_color_linear(QUILL_THEME.search, match);
-            match[3] *= op;
-            for (mi = 0u; mi < nm; ++mi)
+            uint32_t at = 0u, emitted = 0u;
+            while (at + search_ql <= len && emitted < 64u)
             {
-                uint32_t a = matches[mi].start - l.offset;
-                uint32_t b = matches[mi].end - l.offset;
-                float x1 = text_x + font_line_x_for_byte(g, ng, a) - p->scroll_x;
-                float x2 = text_x + font_line_x_for_byte(g, ng, b) - p->scroll_x;
-                if (x1 < text_x) x1 = text_x;
-                emit_solid(dl, x1, y, x2 - x1, lh, match);
+                if (match_at(scratch->line, len, at, p->search_query, search_ql, search_cs))
+                {
+                    float x1 = text_x + font_line_x_for_byte(g, ng, at) - p->scroll_x;
+                    float x2 = text_x + font_line_x_for_byte(g, ng, at + search_ql) - p->scroll_x;
+                    if (x1 < text_x) x1 = text_x;
+                    emit_solid(dl, x1, y, x2 - x1, lh, match);
+                    emitted++;
+                    at += search_ql;
+                }
+                else
+                    at++;
             }
         }
 
         /* Selections behind text. */
         {
             uint32_t si;
-            for (si = 0u; si < ss->count; ++si)
+            for (si = 0u; si < nsel; ++si)
             {
-                uint32_t sel_a = ss_min(&ss->c[si]);
-                uint32_t sel_b = ss_max(&ss->c[si]);
-                if (p->modal && p->modal->mode == QMODE_VISUAL && sel_b < d->q.text_len) sel_b++;
                 uint32_t a, b;
                 float x1, x2;
-                if (sel_a == sel_b || l.offset >= sel_b || l.offset + l.len <= sel_a) continue;
-                a = sel_a > l.offset ? sel_a - l.offset : 0u;
-                b = sel_b < l.offset + l.len ? sel_b - l.offset : l.len;
+                if (sel_a[si] == sel_b[si] || l.offset >= sel_b[si] ||
+                    l.offset + l.len <= sel_a[si]) continue;
+                a = sel_a[si] > l.offset ? sel_a[si] - l.offset : 0u;
+                b = sel_b[si] < l.offset + l.len ? sel_b[si] - l.offset : l.len;
                 if (a > len) a = len;
                 if (b > len) b = len;
                 x1 = text_x + font_line_x_for_byte(g, ng, a) - p->scroll_x;
@@ -6708,10 +5330,18 @@ void frame_build(Document* d, FontSystem* fs, const FrameParams* p,
                        sy + (status_h - lh) * 0.5f + base - (float)e->top - sg[j].y_offset,
                        e, chip_fg, fs);
         }
-        len = snprintf(scratch->status, sizeof scratch->status, "  %s%s  Ln %u, Col %u  %s  %u cursor%s",
-                       d->path[0] ? d->path : "[No Name]", d->dirty ? " *" : "",
-                       cursor_line + 1u, cursor_col + 1u, syntax_name(d->syntax),
-                       ss->count, ss->count == 1u ? "" : "s");
+        if (p->status_message && p->status_message[0])
+            len = snprintf(scratch->status, sizeof scratch->status,
+                           "  %s%s  Ln %u, Col %u  %s  %u cursor%s  |  %s",
+                           d->path[0] ? d->path : "[No Name]", d->dirty ? " *" : "",
+                           cursor_line + 1u, cursor_col + 1u, syntax_name(d->syntax),
+                           ss->count, ss->count == 1u ? "" : "s", p->status_message);
+        else
+            len = snprintf(scratch->status, sizeof scratch->status,
+                           "  %s%s  Ln %u, Col %u  %s  %u cursor%s",
+                           d->path[0] ? d->path : "[No Name]", d->dirty ? " *" : "",
+                           cursor_line + 1u, cursor_col + 1u, syntax_name(d->syntax),
+                           ss->count, ss->count == 1u ? "" : "s");
         if (len < 0) len = 0;
         if ((uint32_t)len > sizeof scratch->status - 1u)
             len = (int)sizeof scratch->status - 1u;
@@ -6791,9 +5421,6 @@ void frame_text(FontSystem* fs, DrawList* dl, const char* text, uint32_t len,
         emit_glyph(dl, gx, baseline_y - (float)e->top - g[i].y_offset, e, c, fs);
     }
 }
-#include <limits.h>
-#include <unistd.h>
-#include <sys/stat.h>
 
 static bool resolve_path(const char* path, char* out, size_t outsz)
 {
@@ -6967,610 +5594,15 @@ void bm_touch_recent(BufferManager* bm, const char* path)
         memcpy(bm->recent[j], bm->recent[j - 1u], sizeof bm->recent[j]);
     snprintf(bm->recent[0], sizeof bm->recent[0], "%s", path);
 }
-#include <GLFW/glfw3.h>
-#include <dirent.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
+#include "spv.h"
 
-/* --- shaders (generated SPIR-V, formerly src/spv.h) --- */
-/* Generated SPIR-V. Do not edit. */
-#ifndef QUILL_SPV_H
-#define QUILL_SPV_H
-#include <stdint.h>
-static const uint32_t solid_vert[] = {
-    0x07230203u, 0x00010000u, 0x0008000bu, 0x0000003eu, 0x00000000u, 0x00020011u, 0x00000001u, 0x0006000bu,
-    0x00000001u, 0x4c534c47u, 0x6474732eu, 0x3035342eu, 0x00000000u, 0x0003000eu, 0x00000000u, 0x00000001u,
-    0x0010000fu, 0x00000000u, 0x00000004u, 0x6e69616du, 0x00000000u, 0x0000000bu, 0x00000021u, 0x00000029u,
-    0x0000002bu, 0x0000002eu, 0x0000002fu, 0x00000031u, 0x00000032u, 0x00000035u, 0x00000037u, 0x00000039u,
-    0x00030003u, 0x00000002u, 0x000001c2u, 0x00040005u, 0x00000004u, 0x6e69616du, 0x00000000u, 0x00030005u,
-    0x00000009u, 0x0063646eu, 0x00030005u, 0x0000000bu, 0x00736f70u, 0x00030005u, 0x0000000du, 0x00004350u,
-    0x00050006u, 0x0000000du, 0x00000000u, 0x65726373u, 0x00006e65u, 0x00050006u, 0x0000000du, 0x00000001u,
-    0x646e6977u, 0x0000776fu, 0x00040006u, 0x0000000du, 0x00000002u, 0x00646170u, 0x00030005u, 0x0000000fu,
-    0x00006370u, 0x00060005u, 0x0000001fu, 0x505f6c67u, 0x65567265u, 0x78657472u, 0x00000000u, 0x00060006u,
-    0x0000001fu, 0x00000000u, 0x505f6c67u, 0x7469736fu, 0x006e6f69u, 0x00070006u, 0x0000001fu, 0x00000001u,
-    0x505f6c67u, 0x746e696fu, 0x657a6953u, 0x00000000u, 0x00070006u, 0x0000001fu, 0x00000002u, 0x435f6c67u,
-    0x4470696cu, 0x61747369u, 0x0065636eu, 0x00070006u, 0x0000001fu, 0x00000003u, 0x435f6c67u, 0x446c6c75u,
-    0x61747369u, 0x0065636eu, 0x00030005u, 0x00000021u, 0x00000000u, 0x00040005u, 0x00000029u, 0x6c6f4376u,
-    0x0000726fu, 0x00040005u, 0x0000002bu, 0x6f6c6f63u, 0x00000072u, 0x00030005u, 0x0000002eu, 0x00565576u,
-    0x00030005u, 0x0000002fu, 0x00007675u, 0x00040005u, 0x00000031u, 0x7a695376u, 0x00000065u, 0x00040005u,
-    0x00000032u, 0x657a6973u, 0x00000000u, 0x00040005u, 0x00000035u, 0x64615276u, 0x00737569u, 0x00040005u,
-    0x00000037u, 0x69646172u, 0x00007375u, 0x00040005u, 0x00000039u, 0x6e695776u, 0x00776f64u, 0x00040047u,
-    0x0000000bu, 0x0000001eu, 0x00000000u, 0x00030047u, 0x0000000du, 0x00000002u, 0x00050048u, 0x0000000du,
-    0x00000000u, 0x00000023u, 0x00000000u, 0x00050048u, 0x0000000du, 0x00000001u, 0x00000023u, 0x00000008u,
-    0x00050048u, 0x0000000du, 0x00000002u, 0x00000023u, 0x0000000cu, 0x00030047u, 0x0000001fu, 0x00000002u,
-    0x00050048u, 0x0000001fu, 0x00000000u, 0x0000000bu, 0x00000000u, 0x00050048u, 0x0000001fu, 0x00000001u,
-    0x0000000bu, 0x00000001u, 0x00050048u, 0x0000001fu, 0x00000002u, 0x0000000bu, 0x00000003u, 0x00050048u,
-    0x0000001fu, 0x00000003u, 0x0000000bu, 0x00000004u, 0x00040047u, 0x00000029u, 0x0000001eu, 0x00000000u,
-    0x00040047u, 0x0000002bu, 0x0000001eu, 0x00000001u, 0x00040047u, 0x0000002eu, 0x0000001eu, 0x00000001u,
-    0x00040047u, 0x0000002fu, 0x0000001eu, 0x00000002u, 0x00040047u, 0x00000031u, 0x0000001eu, 0x00000002u,
-    0x00040047u, 0x00000032u, 0x0000001eu, 0x00000003u, 0x00040047u, 0x00000035u, 0x0000001eu, 0x00000003u,
-    0x00040047u, 0x00000037u, 0x0000001eu, 0x00000004u, 0x00040047u, 0x00000039u, 0x0000001eu, 0x00000004u,
-    0x00020013u, 0x00000002u, 0x00030021u, 0x00000003u, 0x00000002u, 0x00030016u, 0x00000006u, 0x00000020u,
-    0x00040017u, 0x00000007u, 0x00000006u, 0x00000002u, 0x00040020u, 0x00000008u, 0x00000007u, 0x00000007u,
-    0x00040020u, 0x0000000au, 0x00000001u, 0x00000007u, 0x0004003bu, 0x0000000au, 0x0000000bu, 0x00000001u,
-    0x0005001eu, 0x0000000du, 0x00000007u, 0x00000006u, 0x00000006u, 0x00040020u, 0x0000000eu, 0x00000009u,
-    0x0000000du, 0x0004003bu, 0x0000000eu, 0x0000000fu, 0x00000009u, 0x00040015u, 0x00000010u, 0x00000020u,
-    0x00000001u, 0x0004002bu, 0x00000010u, 0x00000011u, 0x00000000u, 0x00040020u, 0x00000012u, 0x00000009u,
-    0x00000007u, 0x0004002bu, 0x00000006u, 0x00000016u, 0x40000000u, 0x0004002bu, 0x00000006u, 0x00000018u,
-    0x3f800000u, 0x00040017u, 0x0000001bu, 0x00000006u, 0x00000004u, 0x00040015u, 0x0000001cu, 0x00000020u,
-    0x00000000u, 0x0004002bu, 0x0000001cu, 0x0000001du, 0x00000001u, 0x0004001cu, 0x0000001eu, 0x00000006u,
-    0x0000001du, 0x0006001eu, 0x0000001fu, 0x0000001bu, 0x00000006u, 0x0000001eu, 0x0000001eu, 0x00040020u,
-    0x00000020u, 0x00000003u, 0x0000001fu, 0x0004003bu, 0x00000020u, 0x00000021u, 0x00000003u, 0x0004002bu,
-    0x00000006u, 0x00000023u, 0x00000000u, 0x00040020u, 0x00000027u, 0x00000003u, 0x0000001bu, 0x0004003bu,
-    0x00000027u, 0x00000029u, 0x00000003u, 0x00040020u, 0x0000002au, 0x00000001u, 0x0000001bu, 0x0004003bu,
-    0x0000002au, 0x0000002bu, 0x00000001u, 0x00040020u, 0x0000002du, 0x00000003u, 0x00000007u, 0x0004003bu,
-    0x0000002du, 0x0000002eu, 0x00000003u, 0x0004003bu, 0x0000000au, 0x0000002fu, 0x00000001u, 0x0004003bu,
-    0x0000002du, 0x00000031u, 0x00000003u, 0x0004003bu, 0x0000000au, 0x00000032u, 0x00000001u, 0x00040020u,
-    0x00000034u, 0x00000003u, 0x00000006u, 0x0004003bu, 0x00000034u, 0x00000035u, 0x00000003u, 0x00040020u,
-    0x00000036u, 0x00000001u, 0x00000006u, 0x0004003bu, 0x00000036u, 0x00000037u, 0x00000001u, 0x0004003bu,
-    0x00000034u, 0x00000039u, 0x00000003u, 0x0004002bu, 0x00000010u, 0x0000003au, 0x00000001u, 0x00040020u,
-    0x0000003bu, 0x00000009u, 0x00000006u, 0x00050036u, 0x00000002u, 0x00000004u, 0x00000000u, 0x00000003u,
-    0x000200f8u, 0x00000005u, 0x0004003bu, 0x00000008u, 0x00000009u, 0x00000007u, 0x0004003du, 0x00000007u,
-    0x0000000cu, 0x0000000bu, 0x00050041u, 0x00000012u, 0x00000013u, 0x0000000fu, 0x00000011u, 0x0004003du,
-    0x00000007u, 0x00000014u, 0x00000013u, 0x00050088u, 0x00000007u, 0x00000015u, 0x0000000cu, 0x00000014u,
-    0x0005008eu, 0x00000007u, 0x00000017u, 0x00000015u, 0x00000016u, 0x00050050u, 0x00000007u, 0x00000019u,
-    0x00000018u, 0x00000018u, 0x00050083u, 0x00000007u, 0x0000001au, 0x00000017u, 0x00000019u, 0x0003003eu,
-    0x00000009u, 0x0000001au, 0x0004003du, 0x00000007u, 0x00000022u, 0x00000009u, 0x00050051u, 0x00000006u,
-    0x00000024u, 0x00000022u, 0x00000000u, 0x00050051u, 0x00000006u, 0x00000025u, 0x00000022u, 0x00000001u,
-    0x00070050u, 0x0000001bu, 0x00000026u, 0x00000024u, 0x00000025u, 0x00000023u, 0x00000018u, 0x00050041u,
-    0x00000027u, 0x00000028u, 0x00000021u, 0x00000011u, 0x0003003eu, 0x00000028u, 0x00000026u, 0x0004003du,
-    0x0000001bu, 0x0000002cu, 0x0000002bu, 0x0003003eu, 0x00000029u, 0x0000002cu, 0x0004003du, 0x00000007u,
-    0x00000030u, 0x0000002fu, 0x0003003eu, 0x0000002eu, 0x00000030u, 0x0004003du, 0x00000007u, 0x00000033u,
-    0x00000032u, 0x0003003eu, 0x00000031u, 0x00000033u, 0x0004003du, 0x00000006u, 0x00000038u, 0x00000037u,
-    0x0003003eu, 0x00000035u, 0x00000038u, 0x00050041u, 0x0000003bu, 0x0000003cu, 0x0000000fu, 0x0000003au,
-    0x0004003du, 0x00000006u, 0x0000003du, 0x0000003cu, 0x0003003eu, 0x00000039u, 0x0000003du, 0x000100fdu,
-    0x00010038u,
-};
-static const uint32_t solid_frag[] = {
-    0x07230203u, 0x00010000u, 0x0008000bu, 0x00000062u, 0x00000000u, 0x00020011u, 0x00000001u, 0x0006000bu,
-    0x00000001u, 0x4c534c47u, 0x6474732eu, 0x3035342eu, 0x00000000u, 0x0003000eu, 0x00000000u, 0x00000001u,
-    0x000b000fu, 0x00000004u, 0x00000004u, 0x6e69616du, 0x00000000u, 0x0000000bu, 0x00000016u, 0x00000028u,
-    0x0000004du, 0x00000053u, 0x00000057u, 0x00030010u, 0x00000004u, 0x00000007u, 0x00030003u, 0x00000002u,
-    0x000001c2u, 0x00040005u, 0x00000004u, 0x6e69616du, 0x00000000u, 0x00040005u, 0x00000008u, 0x68706c61u,
-    0x00000061u, 0x00040005u, 0x0000000bu, 0x64615276u, 0x00737569u, 0x00050005u, 0x00000014u, 0x666c6168u,
-    0x7a69735fu, 0x00000065u, 0x00040005u, 0x00000016u, 0x7a695376u, 0x00000065u, 0x00030005u, 0x0000001cu,
-    0x00000072u, 0x00030005u, 0x00000027u, 0x00000070u, 0x00030005u, 0x00000028u, 0x00565576u, 0x00030005u,
-    0x0000002eu, 0x00000071u, 0x00030005u, 0x00000036u, 0x00000064u, 0x00030005u, 0x0000004au, 0x00000061u,
-    0x00040005u, 0x0000004du, 0x6c6f4376u, 0x0000726fu, 0x00040005u, 0x00000053u, 0x6e695776u, 0x00776f64u,
-    0x00050005u, 0x00000057u, 0x4374756fu, 0x726f6c6fu, 0x00000000u, 0x00040047u, 0x0000000bu, 0x0000001eu,
-    0x00000003u, 0x00040047u, 0x00000016u, 0x0000001eu, 0x00000002u, 0x00040047u, 0x00000028u, 0x0000001eu,
-    0x00000001u, 0x00040047u, 0x0000004du, 0x0000001eu, 0x00000000u, 0x00040047u, 0x00000053u, 0x0000001eu,
-    0x00000004u, 0x00040047u, 0x00000057u, 0x0000001eu, 0x00000000u, 0x00020013u, 0x00000002u, 0x00030021u,
-    0x00000003u, 0x00000002u, 0x00030016u, 0x00000006u, 0x00000020u, 0x00040020u, 0x00000007u, 0x00000007u,
-    0x00000006u, 0x0004002bu, 0x00000006u, 0x00000009u, 0x3f800000u, 0x00040020u, 0x0000000au, 0x00000001u,
-    0x00000006u, 0x0004003bu, 0x0000000au, 0x0000000bu, 0x00000001u, 0x0004002bu, 0x00000006u, 0x0000000du,
-    0x3f000000u, 0x00020014u, 0x0000000eu, 0x00040017u, 0x00000012u, 0x00000006u, 0x00000002u, 0x00040020u,
-    0x00000013u, 0x00000007u, 0x00000012u, 0x00040020u, 0x00000015u, 0x00000001u, 0x00000012u, 0x0004003bu,
-    0x00000015u, 0x00000016u, 0x00000001u, 0x0004002bu, 0x00000006u, 0x00000019u, 0x3a83126fu, 0x0005002cu,
-    0x00000012u, 0x0000001au, 0x00000019u, 0x00000019u, 0x00040015u, 0x0000001eu, 0x00000020u, 0x00000000u,
-    0x0004002bu, 0x0000001eu, 0x0000001fu, 0x00000000u, 0x0004002bu, 0x0000001eu, 0x00000022u, 0x00000001u,
-    0x0004003bu, 0x00000015u, 0x00000028u, 0x00000001u, 0x0004002bu, 0x00000006u, 0x00000038u, 0x00000000u,
-    0x0004002bu, 0x00000006u, 0x00000045u, 0xbf400000u, 0x0004002bu, 0x00000006u, 0x00000046u, 0x3f400000u,
-    0x00040017u, 0x0000004bu, 0x00000006u, 0x00000004u, 0x00040020u, 0x0000004cu, 0x00000001u, 0x0000004bu,
-    0x0004003bu, 0x0000004cu, 0x0000004du, 0x00000001u, 0x0004002bu, 0x0000001eu, 0x0000004eu, 0x00000003u,
-    0x0004003bu, 0x0000000au, 0x00000053u, 0x00000001u, 0x00040020u, 0x00000056u, 0x00000003u, 0x0000004bu,
-    0x0004003bu, 0x00000056u, 0x00000057u, 0x00000003u, 0x00040017u, 0x00000058u, 0x00000006u, 0x00000003u,
-    0x00050036u, 0x00000002u, 0x00000004u, 0x00000000u, 0x00000003u, 0x000200f8u, 0x00000005u, 0x0004003bu,
-    0x00000007u, 0x00000008u, 0x00000007u, 0x0004003bu, 0x00000013u, 0x00000014u, 0x00000007u, 0x0004003bu,
-    0x00000007u, 0x0000001cu, 0x00000007u, 0x0004003bu, 0x00000013u, 0x00000027u, 0x00000007u, 0x0004003bu,
-    0x00000013u, 0x0000002eu, 0x00000007u, 0x0004003bu, 0x00000007u, 0x00000036u, 0x00000007u, 0x0004003bu,
-    0x00000007u, 0x0000004au, 0x00000007u, 0x0003003eu, 0x00000008u, 0x00000009u, 0x0004003du, 0x00000006u,
-    0x0000000cu, 0x0000000bu, 0x000500bau, 0x0000000eu, 0x0000000fu, 0x0000000cu, 0x0000000du, 0x000300f7u,
-    0x00000011u, 0x00000000u, 0x000400fau, 0x0000000fu, 0x00000010u, 0x00000011u, 0x000200f8u, 0x00000010u,
-    0x0004003du, 0x00000012u, 0x00000017u, 0x00000016u, 0x0005008eu, 0x00000012u, 0x00000018u, 0x00000017u,
-    0x0000000du, 0x0007000cu, 0x00000012u, 0x0000001bu, 0x00000001u, 0x00000028u, 0x00000018u, 0x0000001au,
-    0x0003003eu, 0x00000014u, 0x0000001bu, 0x0004003du, 0x00000006u, 0x0000001du, 0x0000000bu, 0x00050041u,
-    0x00000007u, 0x00000020u, 0x00000014u, 0x0000001fu, 0x0004003du, 0x00000006u, 0x00000021u, 0x00000020u,
-    0x00050041u, 0x00000007u, 0x00000023u, 0x00000014u, 0x00000022u, 0x0004003du, 0x00000006u, 0x00000024u,
-    0x00000023u, 0x0007000cu, 0x00000006u, 0x00000025u, 0x00000001u, 0x00000025u, 0x00000021u, 0x00000024u,
-    0x0007000cu, 0x00000006u, 0x00000026u, 0x00000001u, 0x00000025u, 0x0000001du, 0x00000025u, 0x0003003eu,
-    0x0000001cu, 0x00000026u, 0x0004003du, 0x00000012u, 0x00000029u, 0x00000028u, 0x00050050u, 0x00000012u,
-    0x0000002au, 0x0000000du, 0x0000000du, 0x00050083u, 0x00000012u, 0x0000002bu, 0x00000029u, 0x0000002au,
-    0x0004003du, 0x00000012u, 0x0000002cu, 0x00000016u, 0x00050085u, 0x00000012u, 0x0000002du, 0x0000002bu,
-    0x0000002cu, 0x0003003eu, 0x00000027u, 0x0000002du, 0x0004003du, 0x00000012u, 0x0000002fu, 0x00000027u,
-    0x0006000cu, 0x00000012u, 0x00000030u, 0x00000001u, 0x00000004u, 0x0000002fu, 0x0004003du, 0x00000012u,
-    0x00000031u, 0x00000014u, 0x0004003du, 0x00000006u, 0x00000032u, 0x0000001cu, 0x00050050u, 0x00000012u,
-    0x00000033u, 0x00000032u, 0x00000032u, 0x00050083u, 0x00000012u, 0x00000034u, 0x00000031u, 0x00000033u,
-    0x00050083u, 0x00000012u, 0x00000035u, 0x00000030u, 0x00000034u, 0x0003003eu, 0x0000002eu, 0x00000035u,
-    0x0004003du, 0x00000012u, 0x00000037u, 0x0000002eu, 0x00050050u, 0x00000012u, 0x00000039u, 0x00000038u,
-    0x00000038u, 0x0007000cu, 0x00000012u, 0x0000003au, 0x00000001u, 0x00000028u, 0x00000037u, 0x00000039u,
-    0x0006000cu, 0x00000006u, 0x0000003bu, 0x00000001u, 0x00000042u, 0x0000003au, 0x00050041u, 0x00000007u,
-    0x0000003cu, 0x0000002eu, 0x0000001fu, 0x0004003du, 0x00000006u, 0x0000003du, 0x0000003cu, 0x00050041u,
-    0x00000007u, 0x0000003eu, 0x0000002eu, 0x00000022u, 0x0004003du, 0x00000006u, 0x0000003fu, 0x0000003eu,
-    0x0007000cu, 0x00000006u, 0x00000040u, 0x00000001u, 0x00000028u, 0x0000003du, 0x0000003fu, 0x0007000cu,
-    0x00000006u, 0x00000041u, 0x00000001u, 0x00000025u, 0x00000040u, 0x00000038u, 0x00050081u, 0x00000006u,
-    0x00000042u, 0x0000003bu, 0x00000041u, 0x0004003du, 0x00000006u, 0x00000043u, 0x0000001cu, 0x00050083u,
-    0x00000006u, 0x00000044u, 0x00000042u, 0x00000043u, 0x0003003eu, 0x00000036u, 0x00000044u, 0x0004003du,
-    0x00000006u, 0x00000047u, 0x00000036u, 0x0008000cu, 0x00000006u, 0x00000048u, 0x00000001u, 0x00000031u,
-    0x00000045u, 0x00000046u, 0x00000047u, 0x00050083u, 0x00000006u, 0x00000049u, 0x00000009u, 0x00000048u,
-    0x0003003eu, 0x00000008u, 0x00000049u, 0x000200f9u, 0x00000011u, 0x000200f8u, 0x00000011u, 0x00050041u,
-    0x0000000au, 0x0000004fu, 0x0000004du, 0x0000004eu, 0x0004003du, 0x00000006u, 0x00000050u, 0x0000004fu,
-    0x0004003du, 0x00000006u, 0x00000051u, 0x00000008u, 0x00050085u, 0x00000006u, 0x00000052u, 0x00000050u,
-    0x00000051u, 0x0004003du, 0x00000006u, 0x00000054u, 0x00000053u, 0x00050085u, 0x00000006u, 0x00000055u,
-    0x00000052u, 0x00000054u, 0x0003003eu, 0x0000004au, 0x00000055u, 0x0004003du, 0x0000004bu, 0x00000059u,
-    0x0000004du, 0x0008004fu, 0x00000058u, 0x0000005au, 0x00000059u, 0x00000059u, 0x00000000u, 0x00000001u,
-    0x00000002u, 0x0004003du, 0x00000006u, 0x0000005bu, 0x0000004au, 0x0005008eu, 0x00000058u, 0x0000005cu,
-    0x0000005au, 0x0000005bu, 0x0004003du, 0x00000006u, 0x0000005du, 0x0000004au, 0x00050051u, 0x00000006u,
-    0x0000005eu, 0x0000005cu, 0x00000000u, 0x00050051u, 0x00000006u, 0x0000005fu, 0x0000005cu, 0x00000001u,
-    0x00050051u, 0x00000006u, 0x00000060u, 0x0000005cu, 0x00000002u, 0x00070050u, 0x0000004bu, 0x00000061u,
-    0x0000005eu, 0x0000005fu, 0x00000060u, 0x0000005du, 0x0003003eu, 0x00000057u, 0x00000061u, 0x000100fdu,
-    0x00010038u,
-};
-static const uint32_t glyph_vert[] = {
-    0x07230203u, 0x00010000u, 0x0008000bu, 0x00000031u, 0x00000000u, 0x00020011u, 0x00000001u, 0x0006000bu,
-    0x00000001u, 0x4c534c47u, 0x6474732eu, 0x3035342eu, 0x00000000u, 0x0003000eu, 0x00000000u, 0x00000001u,
-    0x000b000fu, 0x00000000u, 0x00000004u, 0x6e69616du, 0x00000000u, 0x0000000bu, 0x00000021u, 0x0000002au,
-    0x0000002bu, 0x0000002du, 0x0000002fu, 0x00030003u, 0x00000002u, 0x000001c2u, 0x00040005u, 0x00000004u,
-    0x6e69616du, 0x00000000u, 0x00030005u, 0x00000009u, 0x0063646eu, 0x00030005u, 0x0000000bu, 0x00736f70u,
-    0x00030005u, 0x0000000du, 0x00004350u, 0x00050006u, 0x0000000du, 0x00000000u, 0x65726373u, 0x00006e65u,
-    0x00050006u, 0x0000000du, 0x00000001u, 0x6d6d6167u, 0x00000061u, 0x00060006u, 0x0000000du, 0x00000002u,
-    0x746e6f63u, 0x74736172u, 0x00000000u, 0x00050006u, 0x0000000du, 0x00000003u, 0x646e6977u, 0x0000776fu,
-    0x00040006u, 0x0000000du, 0x00000004u, 0x00646170u, 0x00030005u, 0x0000000fu, 0x00006370u, 0x00060005u,
-    0x0000001fu, 0x505f6c67u, 0x65567265u, 0x78657472u, 0x00000000u, 0x00060006u, 0x0000001fu, 0x00000000u,
-    0x505f6c67u, 0x7469736fu, 0x006e6f69u, 0x00070006u, 0x0000001fu, 0x00000001u, 0x505f6c67u, 0x746e696fu,
-    0x657a6953u, 0x00000000u, 0x00070006u, 0x0000001fu, 0x00000002u, 0x435f6c67u, 0x4470696cu, 0x61747369u,
-    0x0065636eu, 0x00070006u, 0x0000001fu, 0x00000003u, 0x435f6c67u, 0x446c6c75u, 0x61747369u, 0x0065636eu,
-    0x00030005u, 0x00000021u, 0x00000000u, 0x00030005u, 0x0000002au, 0x00565576u, 0x00030005u, 0x0000002bu,
-    0x00007675u, 0x00040005u, 0x0000002du, 0x6c6f4376u, 0x0000726fu, 0x00040005u, 0x0000002fu, 0x6f6c6f63u,
-    0x00000072u, 0x00040047u, 0x0000000bu, 0x0000001eu, 0x00000000u, 0x00030047u, 0x0000000du, 0x00000002u,
-    0x00050048u, 0x0000000du, 0x00000000u, 0x00000023u, 0x00000000u, 0x00050048u, 0x0000000du, 0x00000001u,
-    0x00000023u, 0x00000008u, 0x00050048u, 0x0000000du, 0x00000002u, 0x00000023u, 0x0000000cu, 0x00050048u,
-    0x0000000du, 0x00000003u, 0x00000023u, 0x00000010u, 0x00050048u, 0x0000000du, 0x00000004u, 0x00000023u,
-    0x00000014u, 0x00030047u, 0x0000001fu, 0x00000002u, 0x00050048u, 0x0000001fu, 0x00000000u, 0x0000000bu,
-    0x00000000u, 0x00050048u, 0x0000001fu, 0x00000001u, 0x0000000bu, 0x00000001u, 0x00050048u, 0x0000001fu,
-    0x00000002u, 0x0000000bu, 0x00000003u, 0x00050048u, 0x0000001fu, 0x00000003u, 0x0000000bu, 0x00000004u,
-    0x00040047u, 0x0000002au, 0x0000001eu, 0x00000000u, 0x00040047u, 0x0000002bu, 0x0000001eu, 0x00000001u,
-    0x00040047u, 0x0000002du, 0x0000001eu, 0x00000001u, 0x00040047u, 0x0000002fu, 0x0000001eu, 0x00000002u,
-    0x00020013u, 0x00000002u, 0x00030021u, 0x00000003u, 0x00000002u, 0x00030016u, 0x00000006u, 0x00000020u,
-    0x00040017u, 0x00000007u, 0x00000006u, 0x00000002u, 0x00040020u, 0x00000008u, 0x00000007u, 0x00000007u,
-    0x00040020u, 0x0000000au, 0x00000001u, 0x00000007u, 0x0004003bu, 0x0000000au, 0x0000000bu, 0x00000001u,
-    0x0007001eu, 0x0000000du, 0x00000007u, 0x00000006u, 0x00000006u, 0x00000006u, 0x00000006u, 0x00040020u,
-    0x0000000eu, 0x00000009u, 0x0000000du, 0x0004003bu, 0x0000000eu, 0x0000000fu, 0x00000009u, 0x00040015u,
-    0x00000010u, 0x00000020u, 0x00000001u, 0x0004002bu, 0x00000010u, 0x00000011u, 0x00000000u, 0x00040020u,
-    0x00000012u, 0x00000009u, 0x00000007u, 0x0004002bu, 0x00000006u, 0x00000016u, 0x40000000u, 0x0004002bu,
-    0x00000006u, 0x00000018u, 0x3f800000u, 0x00040017u, 0x0000001bu, 0x00000006u, 0x00000004u, 0x00040015u,
-    0x0000001cu, 0x00000020u, 0x00000000u, 0x0004002bu, 0x0000001cu, 0x0000001du, 0x00000001u, 0x0004001cu,
-    0x0000001eu, 0x00000006u, 0x0000001du, 0x0006001eu, 0x0000001fu, 0x0000001bu, 0x00000006u, 0x0000001eu,
-    0x0000001eu, 0x00040020u, 0x00000020u, 0x00000003u, 0x0000001fu, 0x0004003bu, 0x00000020u, 0x00000021u,
-    0x00000003u, 0x0004002bu, 0x00000006u, 0x00000023u, 0x00000000u, 0x00040020u, 0x00000027u, 0x00000003u,
-    0x0000001bu, 0x00040020u, 0x00000029u, 0x00000003u, 0x00000007u, 0x0004003bu, 0x00000029u, 0x0000002au,
-    0x00000003u, 0x0004003bu, 0x0000000au, 0x0000002bu, 0x00000001u, 0x0004003bu, 0x00000027u, 0x0000002du,
-    0x00000003u, 0x00040020u, 0x0000002eu, 0x00000001u, 0x0000001bu, 0x0004003bu, 0x0000002eu, 0x0000002fu,
-    0x00000001u, 0x00050036u, 0x00000002u, 0x00000004u, 0x00000000u, 0x00000003u, 0x000200f8u, 0x00000005u,
-    0x0004003bu, 0x00000008u, 0x00000009u, 0x00000007u, 0x0004003du, 0x00000007u, 0x0000000cu, 0x0000000bu,
-    0x00050041u, 0x00000012u, 0x00000013u, 0x0000000fu, 0x00000011u, 0x0004003du, 0x00000007u, 0x00000014u,
-    0x00000013u, 0x00050088u, 0x00000007u, 0x00000015u, 0x0000000cu, 0x00000014u, 0x0005008eu, 0x00000007u,
-    0x00000017u, 0x00000015u, 0x00000016u, 0x00050050u, 0x00000007u, 0x00000019u, 0x00000018u, 0x00000018u,
-    0x00050083u, 0x00000007u, 0x0000001au, 0x00000017u, 0x00000019u, 0x0003003eu, 0x00000009u, 0x0000001au,
-    0x0004003du, 0x00000007u, 0x00000022u, 0x00000009u, 0x00050051u, 0x00000006u, 0x00000024u, 0x00000022u,
-    0x00000000u, 0x00050051u, 0x00000006u, 0x00000025u, 0x00000022u, 0x00000001u, 0x00070050u, 0x0000001bu,
-    0x00000026u, 0x00000024u, 0x00000025u, 0x00000023u, 0x00000018u, 0x00050041u, 0x00000027u, 0x00000028u,
-    0x00000021u, 0x00000011u, 0x0003003eu, 0x00000028u, 0x00000026u, 0x0004003du, 0x00000007u, 0x0000002cu,
-    0x0000002bu, 0x0003003eu, 0x0000002au, 0x0000002cu, 0x0004003du, 0x0000001bu, 0x00000030u, 0x0000002fu,
-    0x0003003eu, 0x0000002du, 0x00000030u, 0x000100fdu, 0x00010038u,
-};
-static const uint32_t glyph_frag[] = {
-    0x07230203u, 0x00010000u, 0x0008000bu, 0x00000048u, 0x00000000u, 0x00020011u, 0x00000001u, 0x0006000bu,
-    0x00000001u, 0x4c534c47u, 0x6474732eu, 0x3035342eu, 0x00000000u, 0x0003000eu, 0x00000000u, 0x00000001u,
-    0x0008000fu, 0x00000004u, 0x00000004u, 0x6e69616du, 0x00000000u, 0x00000010u, 0x00000031u, 0x0000003du,
-    0x00030010u, 0x00000004u, 0x00000007u, 0x00030003u, 0x00000002u, 0x000001c2u, 0x00040005u, 0x00000004u,
-    0x6e69616du, 0x00000000u, 0x00030005u, 0x00000008u, 0x00766f63u, 0x00040005u, 0x0000000cu, 0x616c7461u,
-    0x00000073u, 0x00030005u, 0x00000010u, 0x00565576u, 0x00030005u, 0x00000017u, 0x00000061u, 0x00030005u,
-    0x00000019u, 0x00004350u, 0x00050006u, 0x00000019u, 0x00000000u, 0x65726373u, 0x00006e65u, 0x00050006u,
-    0x00000019u, 0x00000001u, 0x6d6d6167u, 0x00000061u, 0x00060006u, 0x00000019u, 0x00000002u, 0x746e6f63u,
-    0x74736172u, 0x00000000u, 0x00050006u, 0x00000019u, 0x00000003u, 0x646e6977u, 0x0000776fu, 0x00040006u,
-    0x00000019u, 0x00000004u, 0x00646170u, 0x00030005u, 0x0000001bu, 0x00006370u, 0x00030005u, 0x0000002fu,
-    0x00000041u, 0x00040005u, 0x00000031u, 0x6c6f4376u, 0x0000726fu, 0x00050005u, 0x0000003du, 0x4374756fu,
-    0x726f6c6fu, 0x00000000u, 0x00040047u, 0x0000000cu, 0x00000021u, 0x00000000u, 0x00040047u, 0x0000000cu,
-    0x00000022u, 0x00000000u, 0x00040047u, 0x00000010u, 0x0000001eu, 0x00000000u, 0x00030047u, 0x00000019u,
-    0x00000002u, 0x00050048u, 0x00000019u, 0x00000000u, 0x00000023u, 0x00000000u, 0x00050048u, 0x00000019u,
-    0x00000001u, 0x00000023u, 0x00000008u, 0x00050048u, 0x00000019u, 0x00000002u, 0x00000023u, 0x0000000cu,
-    0x00050048u, 0x00000019u, 0x00000003u, 0x00000023u, 0x00000010u, 0x00050048u, 0x00000019u, 0x00000004u,
-    0x00000023u, 0x00000014u, 0x00040047u, 0x00000031u, 0x0000001eu, 0x00000001u, 0x00040047u, 0x0000003du,
-    0x0000001eu, 0x00000000u, 0x00020013u, 0x00000002u, 0x00030021u, 0x00000003u, 0x00000002u, 0x00030016u,
-    0x00000006u, 0x00000020u, 0x00040020u, 0x00000007u, 0x00000007u, 0x00000006u, 0x00090019u, 0x00000009u,
-    0x00000006u, 0x00000001u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000001u, 0x00000000u, 0x0003001bu,
-    0x0000000au, 0x00000009u, 0x00040020u, 0x0000000bu, 0x00000000u, 0x0000000au, 0x0004003bu, 0x0000000bu,
-    0x0000000cu, 0x00000000u, 0x00040017u, 0x0000000eu, 0x00000006u, 0x00000002u, 0x00040020u, 0x0000000fu,
-    0x00000001u, 0x0000000eu, 0x0004003bu, 0x0000000fu, 0x00000010u, 0x00000001u, 0x00040017u, 0x00000012u,
-    0x00000006u, 0x00000004u, 0x00040015u, 0x00000014u, 0x00000020u, 0x00000000u, 0x0004002bu, 0x00000014u,
-    0x00000015u, 0x00000000u, 0x0007001eu, 0x00000019u, 0x0000000eu, 0x00000006u, 0x00000006u, 0x00000006u,
-    0x00000006u, 0x00040020u, 0x0000001au, 0x00000009u, 0x00000019u, 0x0004003bu, 0x0000001au, 0x0000001bu,
-    0x00000009u, 0x00040015u, 0x0000001cu, 0x00000020u, 0x00000001u, 0x0004002bu, 0x0000001cu, 0x0000001du,
-    0x00000002u, 0x00040020u, 0x0000001eu, 0x00000009u, 0x00000006u, 0x0004002bu, 0x00000006u, 0x00000023u,
-    0x3f800000u, 0x0004002bu, 0x00000006u, 0x00000028u, 0x00000000u, 0x0004002bu, 0x0000001cu, 0x0000002bu,
-    0x00000001u, 0x00040020u, 0x00000030u, 0x00000001u, 0x00000012u, 0x0004003bu, 0x00000030u, 0x00000031u,
-    0x00000001u, 0x0004002bu, 0x00000014u, 0x00000032u, 0x00000003u, 0x00040020u, 0x00000033u, 0x00000001u,
-    0x00000006u, 0x0004002bu, 0x0000001cu, 0x00000038u, 0x00000003u, 0x00040020u, 0x0000003cu, 0x00000003u,
-    0x00000012u, 0x0004003bu, 0x0000003cu, 0x0000003du, 0x00000003u, 0x00040017u, 0x0000003eu, 0x00000006u,
-    0x00000003u, 0x00050036u, 0x00000002u, 0x00000004u, 0x00000000u, 0x00000003u, 0x000200f8u, 0x00000005u,
-    0x0004003bu, 0x00000007u, 0x00000008u, 0x00000007u, 0x0004003bu, 0x00000007u, 0x00000017u, 0x00000007u,
-    0x0004003bu, 0x00000007u, 0x0000002fu, 0x00000007u, 0x0004003du, 0x0000000au, 0x0000000du, 0x0000000cu,
-    0x0004003du, 0x0000000eu, 0x00000011u, 0x00000010u, 0x00050057u, 0x00000012u, 0x00000013u, 0x0000000du,
-    0x00000011u, 0x00050051u, 0x00000006u, 0x00000016u, 0x00000013u, 0x00000000u, 0x0003003eu, 0x00000008u,
-    0x00000016u, 0x0004003du, 0x00000006u, 0x00000018u, 0x00000008u, 0x00050041u, 0x0000001eu, 0x0000001fu,
-    0x0000001bu, 0x0000001du, 0x0004003du, 0x00000006u, 0x00000020u, 0x0000001fu, 0x0004003du, 0x00000006u,
-    0x00000021u, 0x00000008u, 0x00050085u, 0x00000006u, 0x00000022u, 0x00000020u, 0x00000021u, 0x0004003du,
-    0x00000006u, 0x00000024u, 0x00000008u, 0x00050083u, 0x00000006u, 0x00000025u, 0x00000023u, 0x00000024u,
-    0x00050085u, 0x00000006u, 0x00000026u, 0x00000022u, 0x00000025u, 0x00050081u, 0x00000006u, 0x00000027u,
-    0x00000018u, 0x00000026u, 0x0008000cu, 0x00000006u, 0x00000029u, 0x00000001u, 0x0000002bu, 0x00000027u,
-    0x00000028u, 0x00000023u, 0x0003003eu, 0x00000017u, 0x00000029u, 0x0004003du, 0x00000006u, 0x0000002au,
-    0x00000017u, 0x00050041u, 0x0000001eu, 0x0000002cu, 0x0000001bu, 0x0000002bu, 0x0004003du, 0x00000006u,
-    0x0000002du, 0x0000002cu, 0x0007000cu, 0x00000006u, 0x0000002eu, 0x00000001u, 0x0000001au, 0x0000002au,
-    0x0000002du, 0x0003003eu, 0x00000017u, 0x0000002eu, 0x00050041u, 0x00000033u, 0x00000034u, 0x00000031u,
-    0x00000032u, 0x0004003du, 0x00000006u, 0x00000035u, 0x00000034u, 0x0004003du, 0x00000006u, 0x00000036u,
-    0x00000017u, 0x00050085u, 0x00000006u, 0x00000037u, 0x00000035u, 0x00000036u, 0x00050041u, 0x0000001eu,
-    0x00000039u, 0x0000001bu, 0x00000038u, 0x0004003du, 0x00000006u, 0x0000003au, 0x00000039u, 0x00050085u,
-    0x00000006u, 0x0000003bu, 0x00000037u, 0x0000003au, 0x0003003eu, 0x0000002fu, 0x0000003bu, 0x0004003du,
-    0x00000012u, 0x0000003fu, 0x00000031u, 0x0008004fu, 0x0000003eu, 0x00000040u, 0x0000003fu, 0x0000003fu,
-    0x00000000u, 0x00000001u, 0x00000002u, 0x0004003du, 0x00000006u, 0x00000041u, 0x0000002fu, 0x0005008eu,
-    0x0000003eu, 0x00000042u, 0x00000040u, 0x00000041u, 0x0004003du, 0x00000006u, 0x00000043u, 0x0000002fu,
-    0x00050051u, 0x00000006u, 0x00000044u, 0x00000042u, 0x00000000u, 0x00050051u, 0x00000006u, 0x00000045u,
-    0x00000042u, 0x00000001u, 0x00050051u, 0x00000006u, 0x00000046u, 0x00000042u, 0x00000002u, 0x00070050u,
-    0x00000012u, 0x00000047u, 0x00000044u, 0x00000045u, 0x00000046u, 0x00000043u, 0x0003003eu, 0x0000003du,
-    0x00000047u, 0x000100fdu, 0x00010038u,
-};
-static const uint32_t vfx_vert[] = {
-    0x07230203u, 0x00010000u, 0x0008000bu, 0x00000034u, 0x00000000u, 0x00020011u, 0x00000001u, 0x0006000bu,
-    0x00000001u, 0x4c534c47u, 0x6474732eu, 0x3035342eu, 0x00000000u, 0x0003000eu, 0x00000000u, 0x00000001u,
-    0x000f000fu, 0x00000000u, 0x00000004u, 0x6e69616du, 0x00000000u, 0x0000000du, 0x00000012u, 0x00000026u,
-    0x00000028u, 0x0000002au, 0x0000002bu, 0x0000002eu, 0x0000002fu, 0x00000031u, 0x00000032u, 0x00030003u,
-    0x00000002u, 0x000001c2u, 0x00040005u, 0x00000004u, 0x6e69616du, 0x00000000u, 0x00060005u, 0x0000000bu,
-    0x505f6c67u, 0x65567265u, 0x78657472u, 0x00000000u, 0x00060006u, 0x0000000bu, 0x00000000u, 0x505f6c67u,
-    0x7469736fu, 0x006e6f69u, 0x00070006u, 0x0000000bu, 0x00000001u, 0x505f6c67u, 0x746e696fu, 0x657a6953u,
-    0x00000000u, 0x00070006u, 0x0000000bu, 0x00000002u, 0x435f6c67u, 0x4470696cu, 0x61747369u, 0x0065636eu,
-    0x00070006u, 0x0000000bu, 0x00000003u, 0x435f6c67u, 0x446c6c75u, 0x61747369u, 0x0065636eu, 0x00030005u,
-    0x0000000du, 0x00000000u, 0x00040005u, 0x00000012u, 0x705f6e69u, 0x0000736fu, 0x00040005u, 0x00000014u,
-    0x68737550u, 0x00000000u, 0x00050006u, 0x00000014u, 0x00000000u, 0x65726373u, 0x00006e65u, 0x00050006u,
-    0x00000014u, 0x00000001u, 0x646e6977u, 0x0000776fu, 0x00040006u, 0x00000014u, 0x00000002u, 0x00646170u,
-    0x00040005u, 0x00000016u, 0x68737570u, 0x00000000u, 0x00040005u, 0x00000026u, 0x6f635f76u, 0x00726f6cu,
-    0x00050005u, 0x00000028u, 0x635f6e69u, 0x726f6c6fu, 0x00000000u, 0x00050005u, 0x0000002au, 0x61705f76u,
-    0x736d6172u, 0x00000000u, 0x00050005u, 0x0000002bu, 0x705f6e69u, 0x6d617261u, 0x00000073u, 0x00040005u,
-    0x0000002eu, 0x69735f76u, 0x0000657au, 0x00040005u, 0x0000002fu, 0x735f6e69u, 0x00657a69u, 0x00040005u,
-    0x00000031u, 0x76755f76u, 0x00000000u, 0x00040005u, 0x00000032u, 0x755f6e69u, 0x00000076u, 0x00030047u,
-    0x0000000bu, 0x00000002u, 0x00050048u, 0x0000000bu, 0x00000000u, 0x0000000bu, 0x00000000u, 0x00050048u,
-    0x0000000bu, 0x00000001u, 0x0000000bu, 0x00000001u, 0x00050048u, 0x0000000bu, 0x00000002u, 0x0000000bu,
-    0x00000003u, 0x00050048u, 0x0000000bu, 0x00000003u, 0x0000000bu, 0x00000004u, 0x00040047u, 0x00000012u,
-    0x0000001eu, 0x00000000u, 0x00030047u, 0x00000014u, 0x00000002u, 0x00050048u, 0x00000014u, 0x00000000u,
-    0x00000023u, 0x00000000u, 0x00050048u, 0x00000014u, 0x00000001u, 0x00000023u, 0x00000008u, 0x00050048u,
-    0x00000014u, 0x00000002u, 0x00000023u, 0x0000000cu, 0x00040047u, 0x00000026u, 0x0000001eu, 0x00000000u,
-    0x00040047u, 0x00000028u, 0x0000001eu, 0x00000001u, 0x00040047u, 0x0000002au, 0x0000001eu, 0x00000001u,
-    0x00040047u, 0x0000002bu, 0x0000001eu, 0x00000002u, 0x00040047u, 0x0000002eu, 0x0000001eu, 0x00000002u,
-    0x00040047u, 0x0000002fu, 0x0000001eu, 0x00000003u, 0x00040047u, 0x00000031u, 0x0000001eu, 0x00000003u,
-    0x00040047u, 0x00000032u, 0x0000001eu, 0x00000004u, 0x00020013u, 0x00000002u, 0x00030021u, 0x00000003u,
-    0x00000002u, 0x00030016u, 0x00000006u, 0x00000020u, 0x00040017u, 0x00000007u, 0x00000006u, 0x00000004u,
-    0x00040015u, 0x00000008u, 0x00000020u, 0x00000000u, 0x0004002bu, 0x00000008u, 0x00000009u, 0x00000001u,
-    0x0004001cu, 0x0000000au, 0x00000006u, 0x00000009u, 0x0006001eu, 0x0000000bu, 0x00000007u, 0x00000006u,
-    0x0000000au, 0x0000000au, 0x00040020u, 0x0000000cu, 0x00000003u, 0x0000000bu, 0x0004003bu, 0x0000000cu,
-    0x0000000du, 0x00000003u, 0x00040015u, 0x0000000eu, 0x00000020u, 0x00000001u, 0x0004002bu, 0x0000000eu,
-    0x0000000fu, 0x00000000u, 0x00040017u, 0x00000010u, 0x00000006u, 0x00000002u, 0x00040020u, 0x00000011u,
-    0x00000001u, 0x00000010u, 0x0004003bu, 0x00000011u, 0x00000012u, 0x00000001u, 0x0005001eu, 0x00000014u,
-    0x00000010u, 0x00000006u, 0x00000006u, 0x00040020u, 0x00000015u, 0x00000009u, 0x00000014u, 0x0004003bu,
-    0x00000015u, 0x00000016u, 0x00000009u, 0x00040020u, 0x00000017u, 0x00000009u, 0x00000010u, 0x0004002bu,
-    0x00000006u, 0x0000001bu, 0x40000000u, 0x0004002bu, 0x00000006u, 0x0000001du, 0x3f800000u, 0x0004002bu,
-    0x00000006u, 0x00000020u, 0x00000000u, 0x00040020u, 0x00000024u, 0x00000003u, 0x00000007u, 0x0004003bu,
-    0x00000024u, 0x00000026u, 0x00000003u, 0x00040020u, 0x00000027u, 0x00000001u, 0x00000007u, 0x0004003bu,
-    0x00000027u, 0x00000028u, 0x00000001u, 0x0004003bu, 0x00000024u, 0x0000002au, 0x00000003u, 0x0004003bu,
-    0x00000027u, 0x0000002bu, 0x00000001u, 0x00040020u, 0x0000002du, 0x00000003u, 0x00000010u, 0x0004003bu,
-    0x0000002du, 0x0000002eu, 0x00000003u, 0x0004003bu, 0x00000011u, 0x0000002fu, 0x00000001u, 0x0004003bu,
-    0x0000002du, 0x00000031u, 0x00000003u, 0x0004003bu, 0x00000011u, 0x00000032u, 0x00000001u, 0x00050036u,
-    0x00000002u, 0x00000004u, 0x00000000u, 0x00000003u, 0x000200f8u, 0x00000005u, 0x0004003du, 0x00000010u,
-    0x00000013u, 0x00000012u, 0x00050041u, 0x00000017u, 0x00000018u, 0x00000016u, 0x0000000fu, 0x0004003du,
-    0x00000010u, 0x00000019u, 0x00000018u, 0x00050088u, 0x00000010u, 0x0000001au, 0x00000013u, 0x00000019u,
-    0x0005008eu, 0x00000010u, 0x0000001cu, 0x0000001au, 0x0000001bu, 0x00050050u, 0x00000010u, 0x0000001eu,
-    0x0000001du, 0x0000001du, 0x00050083u, 0x00000010u, 0x0000001fu, 0x0000001cu, 0x0000001eu, 0x00050051u,
-    0x00000006u, 0x00000021u, 0x0000001fu, 0x00000000u, 0x00050051u, 0x00000006u, 0x00000022u, 0x0000001fu,
-    0x00000001u, 0x00070050u, 0x00000007u, 0x00000023u, 0x00000021u, 0x00000022u, 0x00000020u, 0x0000001du,
-    0x00050041u, 0x00000024u, 0x00000025u, 0x0000000du, 0x0000000fu, 0x0003003eu, 0x00000025u, 0x00000023u,
-    0x0004003du, 0x00000007u, 0x00000029u, 0x00000028u, 0x0003003eu, 0x00000026u, 0x00000029u, 0x0004003du,
-    0x00000007u, 0x0000002cu, 0x0000002bu, 0x0003003eu, 0x0000002au, 0x0000002cu, 0x0004003du, 0x00000010u,
-    0x00000030u, 0x0000002fu, 0x0003003eu, 0x0000002eu, 0x00000030u, 0x0004003du, 0x00000010u, 0x00000033u,
-    0x00000032u, 0x0003003eu, 0x00000031u, 0x00000033u, 0x000100fdu, 0x00010038u,
-};
-static const uint32_t vfx_frag[] = {
-    0x07230203u, 0x00010000u, 0x0008000bu, 0x000000b5u, 0x00000000u, 0x00020011u, 0x00000001u, 0x0006000bu,
-    0x00000001u, 0x4c534c47u, 0x6474732eu, 0x3035342eu, 0x00000000u, 0x0003000eu, 0x00000000u, 0x00000001u,
-    0x000a000fu, 0x00000004u, 0x00000004u, 0x6e69616du, 0x00000000u, 0x00000027u, 0x0000002fu, 0x00000038u,
-    0x0000009au, 0x000000aau, 0x00030010u, 0x00000004u, 0x00000007u, 0x00030003u, 0x00000002u, 0x000001c2u,
-    0x00040005u, 0x00000004u, 0x6e69616du, 0x00000000u, 0x00070005u, 0x0000000cu, 0x74636572u, 0x6664735fu,
-    0x32667628u, 0x3266763bu, 0x0000003bu, 0x00030005u, 0x0000000au, 0x00000070u, 0x00030005u, 0x0000000bu,
-    0x00000062u, 0x00030005u, 0x0000000eu, 0x00000071u, 0x00030005u, 0x00000025u, 0x00000062u, 0x00040005u,
-    0x00000027u, 0x69735f76u, 0x0000657au, 0x00030005u, 0x0000002eu, 0x00000070u, 0x00040005u, 0x0000002fu,
-    0x76755f76u, 0x00000000u, 0x00040005u, 0x00000035u, 0x70616873u, 0x00000065u, 0x00050005u, 0x00000038u,
-    0x61705f76u, 0x736d6172u, 0x00000000u, 0x00040005u, 0x0000003cu, 0x6f727473u, 0x0000656bu, 0x00030005u,
-    0x0000003fu, 0x00006161u, 0x00030005u, 0x00000049u, 0x00000064u, 0x00040005u, 0x00000056u, 0x68706c61u,
-    0x00000061u, 0x00040005u, 0x0000007eu, 0x61726170u, 0x0000006du, 0x00040005u, 0x00000080u, 0x61726170u,
-    0x0000006du, 0x00040005u, 0x0000008eu, 0x61726170u, 0x0000006du, 0x00040005u, 0x00000090u, 0x61726170u,
-    0x0000006du, 0x00030005u, 0x00000099u, 0x00000061u, 0x00040005u, 0x0000009au, 0x6f635f76u, 0x00726f6cu,
-    0x00040005u, 0x000000a0u, 0x68737550u, 0x00000000u, 0x00050006u, 0x000000a0u, 0x00000000u, 0x65726373u,
-    0x00006e65u, 0x00050006u, 0x000000a0u, 0x00000001u, 0x646e6977u, 0x0000776fu, 0x00040006u, 0x000000a0u,
-    0x00000002u, 0x00646170u, 0x00030005u, 0x000000a2u, 0x00006370u, 0x00050005u, 0x000000aau, 0x5f74756fu,
-    0x6f6c6f63u, 0x00000072u, 0x00040047u, 0x00000027u, 0x0000001eu, 0x00000002u, 0x00040047u, 0x0000002fu,
-    0x0000001eu, 0x00000003u, 0x00040047u, 0x00000038u, 0x0000001eu, 0x00000001u, 0x00040047u, 0x0000009au,
-    0x0000001eu, 0x00000000u, 0x00030047u, 0x000000a0u, 0x00000002u, 0x00050048u, 0x000000a0u, 0x00000000u,
-    0x00000023u, 0x00000000u, 0x00050048u, 0x000000a0u, 0x00000001u, 0x00000023u, 0x00000008u, 0x00050048u,
-    0x000000a0u, 0x00000002u, 0x00000023u, 0x0000000cu, 0x00040047u, 0x000000aau, 0x0000001eu, 0x00000000u,
-    0x00020013u, 0x00000002u, 0x00030021u, 0x00000003u, 0x00000002u, 0x00030016u, 0x00000006u, 0x00000020u,
-    0x00040017u, 0x00000007u, 0x00000006u, 0x00000002u, 0x00040020u, 0x00000008u, 0x00000007u, 0x00000007u,
-    0x00050021u, 0x00000009u, 0x00000006u, 0x00000008u, 0x00000008u, 0x0004002bu, 0x00000006u, 0x00000014u,
-    0x00000000u, 0x00040015u, 0x00000018u, 0x00000020u, 0x00000000u, 0x0004002bu, 0x00000018u, 0x00000019u,
-    0x00000000u, 0x00040020u, 0x0000001au, 0x00000007u, 0x00000006u, 0x0004002bu, 0x00000018u, 0x0000001du,
-    0x00000001u, 0x00040020u, 0x00000026u, 0x00000001u, 0x00000007u, 0x0004003bu, 0x00000026u, 0x00000027u,
-    0x00000001u, 0x0004002bu, 0x00000006u, 0x00000029u, 0x3f000000u, 0x0004002bu, 0x00000006u, 0x0000002bu,
-    0x3a83126fu, 0x0005002cu, 0x00000007u, 0x0000002cu, 0x0000002bu, 0x0000002bu, 0x0004003bu, 0x00000026u,
-    0x0000002fu, 0x00000001u, 0x00040017u, 0x00000036u, 0x00000006u, 0x00000004u, 0x00040020u, 0x00000037u,
-    0x00000001u, 0x00000036u, 0x0004003bu, 0x00000037u, 0x00000038u, 0x00000001u, 0x00040020u, 0x00000039u,
-    0x00000001u, 0x00000006u, 0x0004002bu, 0x00000018u, 0x00000040u, 0x00000002u, 0x00020014u, 0x00000045u,
-    0x0004002bu, 0x00000006u, 0x0000004eu, 0x3f800000u, 0x0004002bu, 0x00000006u, 0x0000005fu, 0x3fc00000u,
-    0x0004002bu, 0x00000006u, 0x0000007au, 0x40200000u, 0x0004003bu, 0x00000037u, 0x0000009au, 0x00000001u,
-    0x0004002bu, 0x00000018u, 0x0000009bu, 0x00000003u, 0x0005001eu, 0x000000a0u, 0x00000007u, 0x00000006u,
-    0x00000006u, 0x00040020u, 0x000000a1u, 0x00000009u, 0x000000a0u, 0x0004003bu, 0x000000a1u, 0x000000a2u,
-    0x00000009u, 0x00040015u, 0x000000a3u, 0x00000020u, 0x00000001u, 0x0004002bu, 0x000000a3u, 0x000000a4u,
-    0x00000001u, 0x00040020u, 0x000000a5u, 0x00000009u, 0x00000006u, 0x00040020u, 0x000000a9u, 0x00000003u,
-    0x00000036u, 0x0004003bu, 0x000000a9u, 0x000000aau, 0x00000003u, 0x00040017u, 0x000000abu, 0x00000006u,
-    0x00000003u, 0x00050036u, 0x00000002u, 0x00000004u, 0x00000000u, 0x00000003u, 0x000200f8u, 0x00000005u,
-    0x0004003bu, 0x00000008u, 0x00000025u, 0x00000007u, 0x0004003bu, 0x00000008u, 0x0000002eu, 0x00000007u,
-    0x0004003bu, 0x0000001au, 0x00000035u, 0x00000007u, 0x0004003bu, 0x0000001au, 0x0000003cu, 0x00000007u,
-    0x0004003bu, 0x0000001au, 0x0000003fu, 0x00000007u, 0x0004003bu, 0x0000001au, 0x00000049u, 0x00000007u,
-    0x0004003bu, 0x0000001au, 0x00000056u, 0x00000007u, 0x0004003bu, 0x00000008u, 0x0000007eu, 0x00000007u,
-    0x0004003bu, 0x00000008u, 0x00000080u, 0x00000007u, 0x0004003bu, 0x00000008u, 0x0000008eu, 0x00000007u,
-    0x0004003bu, 0x00000008u, 0x00000090u, 0x00000007u, 0x0004003bu, 0x0000001au, 0x00000099u, 0x00000007u,
-    0x0004003du, 0x00000007u, 0x00000028u, 0x00000027u, 0x0005008eu, 0x00000007u, 0x0000002au, 0x00000028u,
-    0x00000029u, 0x0007000cu, 0x00000007u, 0x0000002du, 0x00000001u, 0x00000028u, 0x0000002au, 0x0000002cu,
-    0x0003003eu, 0x00000025u, 0x0000002du, 0x0004003du, 0x00000007u, 0x00000030u, 0x0000002fu, 0x00050050u,
-    0x00000007u, 0x00000031u, 0x00000029u, 0x00000029u, 0x00050083u, 0x00000007u, 0x00000032u, 0x00000030u,
-    0x00000031u, 0x0004003du, 0x00000007u, 0x00000033u, 0x00000027u, 0x00050085u, 0x00000007u, 0x00000034u,
-    0x00000032u, 0x00000033u, 0x0003003eu, 0x0000002eu, 0x00000034u, 0x00050041u, 0x00000039u, 0x0000003au,
-    0x00000038u, 0x00000019u, 0x0004003du, 0x00000006u, 0x0000003bu, 0x0000003au, 0x0003003eu, 0x00000035u,
-    0x0000003bu, 0x00050041u, 0x00000039u, 0x0000003du, 0x00000038u, 0x0000001du, 0x0004003du, 0x00000006u,
-    0x0000003eu, 0x0000003du, 0x0003003eu, 0x0000003cu, 0x0000003eu, 0x00050041u, 0x00000039u, 0x00000041u,
-    0x00000038u, 0x00000040u, 0x0004003du, 0x00000006u, 0x00000042u, 0x00000041u, 0x0007000cu, 0x00000006u,
-    0x00000043u, 0x00000001u, 0x00000028u, 0x00000042u, 0x00000029u, 0x0003003eu, 0x0000003fu, 0x00000043u,
-    0x0004003du, 0x00000006u, 0x00000044u, 0x00000035u, 0x000500b8u, 0x00000045u, 0x00000046u, 0x00000044u,
-    0x00000029u, 0x000300f7u, 0x00000048u, 0x00000000u, 0x000400fau, 0x00000046u, 0x00000047u, 0x0000005du,
-    0x000200f8u, 0x00000047u, 0x0004003du, 0x00000007u, 0x0000004au, 0x0000002eu, 0x0004003du, 0x00000007u,
-    0x0000004bu, 0x00000025u, 0x00050088u, 0x00000007u, 0x0000004cu, 0x0000004au, 0x0000004bu, 0x0006000cu,
-    0x00000006u, 0x0000004du, 0x00000001u, 0x00000042u, 0x0000004cu, 0x00050083u, 0x00000006u, 0x0000004fu,
-    0x0000004du, 0x0000004eu, 0x00050041u, 0x0000001au, 0x00000050u, 0x00000025u, 0x00000019u, 0x0004003du,
-    0x00000006u, 0x00000051u, 0x00000050u, 0x00050041u, 0x0000001au, 0x00000052u, 0x00000025u, 0x0000001du,
-    0x0004003du, 0x00000006u, 0x00000053u, 0x00000052u, 0x0007000cu, 0x00000006u, 0x00000054u, 0x00000001u,
-    0x00000025u, 0x00000051u, 0x00000053u, 0x00050085u, 0x00000006u, 0x00000055u, 0x0000004fu, 0x00000054u,
-    0x0003003eu, 0x00000049u, 0x00000055u, 0x0004003du, 0x00000006u, 0x00000057u, 0x0000003fu, 0x0004007fu,
-    0x00000006u, 0x00000058u, 0x00000057u, 0x0004003du, 0x00000006u, 0x00000059u, 0x0000003fu, 0x0004003du,
-    0x00000006u, 0x0000005au, 0x00000049u, 0x0008000cu, 0x00000006u, 0x0000005bu, 0x00000001u, 0x00000031u,
-    0x00000058u, 0x00000059u, 0x0000005au, 0x00050083u, 0x00000006u, 0x0000005cu, 0x0000004eu, 0x0000005bu,
-    0x0003003eu, 0x00000056u, 0x0000005cu, 0x000200f9u, 0x00000048u, 0x000200f8u, 0x0000005du, 0x0004003du,
-    0x00000006u, 0x0000005eu, 0x00000035u, 0x000500b8u, 0x00000045u, 0x00000060u, 0x0000005eu, 0x0000005fu,
-    0x000300f7u, 0x00000062u, 0x00000000u, 0x000400fau, 0x00000060u, 0x00000061u, 0x00000078u, 0x000200f8u,
-    0x00000061u, 0x0004003du, 0x00000007u, 0x00000063u, 0x0000002eu, 0x0004003du, 0x00000007u, 0x00000064u,
-    0x00000025u, 0x00050088u, 0x00000007u, 0x00000065u, 0x00000063u, 0x00000064u, 0x0006000cu, 0x00000006u,
-    0x00000066u, 0x00000001u, 0x00000042u, 0x00000065u, 0x00050083u, 0x00000006u, 0x00000067u, 0x00000066u,
-    0x0000004eu, 0x00050041u, 0x0000001au, 0x00000068u, 0x00000025u, 0x00000019u, 0x0004003du, 0x00000006u,
-    0x00000069u, 0x00000068u, 0x00050041u, 0x0000001au, 0x0000006au, 0x00000025u, 0x0000001du, 0x0004003du,
-    0x00000006u, 0x0000006bu, 0x0000006au, 0x0007000cu, 0x00000006u, 0x0000006cu, 0x00000001u, 0x00000025u,
-    0x00000069u, 0x0000006bu, 0x00050085u, 0x00000006u, 0x0000006du, 0x00000067u, 0x0000006cu, 0x0003003eu,
-    0x00000049u, 0x0000006du, 0x0004003du, 0x00000006u, 0x0000006eu, 0x0000003fu, 0x0004007fu, 0x00000006u,
-    0x0000006fu, 0x0000006eu, 0x0004003du, 0x00000006u, 0x00000070u, 0x0000003fu, 0x0004003du, 0x00000006u,
-    0x00000071u, 0x00000049u, 0x0006000cu, 0x00000006u, 0x00000072u, 0x00000001u, 0x00000004u, 0x00000071u,
-    0x0004003du, 0x00000006u, 0x00000073u, 0x0000003cu, 0x00050085u, 0x00000006u, 0x00000074u, 0x00000073u,
-    0x00000029u, 0x00050083u, 0x00000006u, 0x00000075u, 0x00000072u, 0x00000074u, 0x0008000cu, 0x00000006u,
-    0x00000076u, 0x00000001u, 0x00000031u, 0x0000006fu, 0x00000070u, 0x00000075u, 0x00050083u, 0x00000006u,
-    0x00000077u, 0x0000004eu, 0x00000076u, 0x0003003eu, 0x00000056u, 0x00000077u, 0x000200f9u, 0x00000062u,
-    0x000200f8u, 0x00000078u, 0x0004003du, 0x00000006u, 0x00000079u, 0x00000035u, 0x000500b8u, 0x00000045u,
-    0x0000007bu, 0x00000079u, 0x0000007au, 0x000300f7u, 0x0000007du, 0x00000000u, 0x000400fau, 0x0000007bu,
-    0x0000007cu, 0x0000008du, 0x000200f8u, 0x0000007cu, 0x0004003du, 0x00000007u, 0x0000007fu, 0x0000002eu,
-    0x0003003eu, 0x0000007eu, 0x0000007fu, 0x0004003du, 0x00000007u, 0x00000081u, 0x00000025u, 0x0003003eu,
-    0x00000080u, 0x00000081u, 0x00060039u, 0x00000006u, 0x00000082u, 0x0000000cu, 0x0000007eu, 0x00000080u,
-    0x0003003eu, 0x00000049u, 0x00000082u, 0x0004003du, 0x00000006u, 0x00000083u, 0x0000003fu, 0x0004007fu,
-    0x00000006u, 0x00000084u, 0x00000083u, 0x0004003du, 0x00000006u, 0x00000085u, 0x0000003fu, 0x0004003du,
-    0x00000006u, 0x00000086u, 0x00000049u, 0x0006000cu, 0x00000006u, 0x00000087u, 0x00000001u, 0x00000004u,
-    0x00000086u, 0x0004003du, 0x00000006u, 0x00000088u, 0x0000003cu, 0x00050085u, 0x00000006u, 0x00000089u,
-    0x00000088u, 0x00000029u, 0x00050083u, 0x00000006u, 0x0000008au, 0x00000087u, 0x00000089u, 0x0008000cu,
-    0x00000006u, 0x0000008bu, 0x00000001u, 0x00000031u, 0x00000084u, 0x00000085u, 0x0000008au, 0x00050083u,
-    0x00000006u, 0x0000008cu, 0x0000004eu, 0x0000008bu, 0x0003003eu, 0x00000056u, 0x0000008cu, 0x000200f9u,
-    0x0000007du, 0x000200f8u, 0x0000008du, 0x0004003du, 0x00000007u, 0x0000008fu, 0x0000002eu, 0x0003003eu,
-    0x0000008eu, 0x0000008fu, 0x0004003du, 0x00000007u, 0x00000091u, 0x00000025u, 0x0003003eu, 0x00000090u,
-    0x00000091u, 0x00060039u, 0x00000006u, 0x00000092u, 0x0000000cu, 0x0000008eu, 0x00000090u, 0x0003003eu,
-    0x00000049u, 0x00000092u, 0x0004003du, 0x00000006u, 0x00000093u, 0x0000003fu, 0x0004007fu, 0x00000006u,
-    0x00000094u, 0x00000093u, 0x0004003du, 0x00000006u, 0x00000095u, 0x0000003fu, 0x0004003du, 0x00000006u,
-    0x00000096u, 0x00000049u, 0x0008000cu, 0x00000006u, 0x00000097u, 0x00000001u, 0x00000031u, 0x00000094u,
-    0x00000095u, 0x00000096u, 0x00050083u, 0x00000006u, 0x00000098u, 0x0000004eu, 0x00000097u, 0x0003003eu,
-    0x00000056u, 0x00000098u, 0x000200f9u, 0x0000007du, 0x000200f8u, 0x0000007du, 0x000200f9u, 0x00000062u,
-    0x000200f8u, 0x00000062u, 0x000200f9u, 0x00000048u, 0x000200f8u, 0x00000048u, 0x00050041u, 0x00000039u,
-    0x0000009cu, 0x0000009au, 0x0000009bu, 0x0004003du, 0x00000006u, 0x0000009du, 0x0000009cu, 0x0004003du,
-    0x00000006u, 0x0000009eu, 0x00000056u, 0x00050085u, 0x00000006u, 0x0000009fu, 0x0000009du, 0x0000009eu,
-    0x00050041u, 0x000000a5u, 0x000000a6u, 0x000000a2u, 0x000000a4u, 0x0004003du, 0x00000006u, 0x000000a7u,
-    0x000000a6u, 0x00050085u, 0x00000006u, 0x000000a8u, 0x0000009fu, 0x000000a7u, 0x0003003eu, 0x00000099u,
-    0x000000a8u, 0x0004003du, 0x00000036u, 0x000000acu, 0x0000009au, 0x0008004fu, 0x000000abu, 0x000000adu,
-    0x000000acu, 0x000000acu, 0x00000000u, 0x00000001u, 0x00000002u, 0x0004003du, 0x00000006u, 0x000000aeu,
-    0x00000099u, 0x0005008eu, 0x000000abu, 0x000000afu, 0x000000adu, 0x000000aeu, 0x0004003du, 0x00000006u,
-    0x000000b0u, 0x00000099u, 0x00050051u, 0x00000006u, 0x000000b1u, 0x000000afu, 0x00000000u, 0x00050051u,
-    0x00000006u, 0x000000b2u, 0x000000afu, 0x00000001u, 0x00050051u, 0x00000006u, 0x000000b3u, 0x000000afu,
-    0x00000002u, 0x00070050u, 0x00000036u, 0x000000b4u, 0x000000b1u, 0x000000b2u, 0x000000b3u, 0x000000b0u,
-    0x0003003eu, 0x000000aau, 0x000000b4u, 0x000100fdu, 0x00010038u, 0x00050036u, 0x00000006u, 0x0000000cu,
-    0x00000000u, 0x00000009u, 0x00030037u, 0x00000008u, 0x0000000au, 0x00030037u, 0x00000008u, 0x0000000bu,
-    0x000200f8u, 0x0000000du, 0x0004003bu, 0x00000008u, 0x0000000eu, 0x00000007u, 0x0004003du, 0x00000007u,
-    0x0000000fu, 0x0000000au, 0x0006000cu, 0x00000007u, 0x00000010u, 0x00000001u, 0x00000004u, 0x0000000fu,
-    0x0004003du, 0x00000007u, 0x00000011u, 0x0000000bu, 0x00050083u, 0x00000007u, 0x00000012u, 0x00000010u,
-    0x00000011u, 0x0003003eu, 0x0000000eu, 0x00000012u, 0x0004003du, 0x00000007u, 0x00000013u, 0x0000000eu,
-    0x00050050u, 0x00000007u, 0x00000015u, 0x00000014u, 0x00000014u, 0x0007000cu, 0x00000007u, 0x00000016u,
-    0x00000001u, 0x00000028u, 0x00000013u, 0x00000015u, 0x0006000cu, 0x00000006u, 0x00000017u, 0x00000001u,
-    0x00000042u, 0x00000016u, 0x00050041u, 0x0000001au, 0x0000001bu, 0x0000000eu, 0x00000019u, 0x0004003du,
-    0x00000006u, 0x0000001cu, 0x0000001bu, 0x00050041u, 0x0000001au, 0x0000001eu, 0x0000000eu, 0x0000001du,
-    0x0004003du, 0x00000006u, 0x0000001fu, 0x0000001eu, 0x0007000cu, 0x00000006u, 0x00000020u, 0x00000001u,
-    0x00000028u, 0x0000001cu, 0x0000001fu, 0x0007000cu, 0x00000006u, 0x00000021u, 0x00000001u, 0x00000025u,
-    0x00000020u, 0x00000014u, 0x00050081u, 0x00000006u, 0x00000022u, 0x00000017u, 0x00000021u, 0x000200feu,
-    0x00000022u, 0x00010038u,
-};
-static const uint32_t bg_vert[] = {
-    0x07230203u, 0x00010000u, 0x0008000bu, 0x0000002eu, 0x00000000u, 0x00020011u, 0x00000001u, 0x0006000bu,
-    0x00000001u, 0x4c534c47u, 0x6474732eu, 0x3035342eu, 0x00000000u, 0x0003000eu, 0x00000000u, 0x00000001u,
-    0x0008000fu, 0x00000000u, 0x00000004u, 0x6e69616du, 0x00000000u, 0x0000000cu, 0x00000018u, 0x00000020u,
-    0x00030003u, 0x00000002u, 0x000001c2u, 0x00040005u, 0x00000004u, 0x6e69616du, 0x00000000u, 0x00030005u,
-    0x00000009u, 0x00000070u, 0x00060005u, 0x0000000cu, 0x565f6c67u, 0x65747265u, 0x646e4978u, 0x00007865u,
-    0x00030005u, 0x00000018u, 0x00565576u, 0x00060005u, 0x0000001eu, 0x505f6c67u, 0x65567265u, 0x78657472u,
-    0x00000000u, 0x00060006u, 0x0000001eu, 0x00000000u, 0x505f6c67u, 0x7469736fu, 0x006e6f69u, 0x00070006u,
-    0x0000001eu, 0x00000001u, 0x505f6c67u, 0x746e696fu, 0x657a6953u, 0x00000000u, 0x00070006u, 0x0000001eu,
-    0x00000002u, 0x435f6c67u, 0x4470696cu, 0x61747369u, 0x0065636eu, 0x00070006u, 0x0000001eu, 0x00000003u,
-    0x435f6c67u, 0x446c6c75u, 0x61747369u, 0x0065636eu, 0x00030005u, 0x00000020u, 0x00000000u, 0x00040047u,
-    0x0000000cu, 0x0000000bu, 0x0000002au, 0x00040047u, 0x00000018u, 0x0000001eu, 0x00000000u, 0x00030047u,
-    0x0000001eu, 0x00000002u, 0x00050048u, 0x0000001eu, 0x00000000u, 0x0000000bu, 0x00000000u, 0x00050048u,
-    0x0000001eu, 0x00000001u, 0x0000000bu, 0x00000001u, 0x00050048u, 0x0000001eu, 0x00000002u, 0x0000000bu,
-    0x00000003u, 0x00050048u, 0x0000001eu, 0x00000003u, 0x0000000bu, 0x00000004u, 0x00020013u, 0x00000002u,
-    0x00030021u, 0x00000003u, 0x00000002u, 0x00030016u, 0x00000006u, 0x00000020u, 0x00040017u, 0x00000007u,
-    0x00000006u, 0x00000002u, 0x00040020u, 0x00000008u, 0x00000007u, 0x00000007u, 0x00040015u, 0x0000000au,
-    0x00000020u, 0x00000001u, 0x00040020u, 0x0000000bu, 0x00000001u, 0x0000000au, 0x0004003bu, 0x0000000bu,
-    0x0000000cu, 0x00000001u, 0x0004002bu, 0x0000000au, 0x0000000eu, 0x00000001u, 0x0004002bu, 0x0000000au,
-    0x00000010u, 0x00000002u, 0x00040020u, 0x00000017u, 0x00000003u, 0x00000007u, 0x0004003bu, 0x00000017u,
-    0x00000018u, 0x00000003u, 0x00040017u, 0x0000001au, 0x00000006u, 0x00000004u, 0x00040015u, 0x0000001bu,
-    0x00000020u, 0x00000000u, 0x0004002bu, 0x0000001bu, 0x0000001cu, 0x00000001u, 0x0004001cu, 0x0000001du,
-    0x00000006u, 0x0000001cu, 0x0006001eu, 0x0000001eu, 0x0000001au, 0x00000006u, 0x0000001du, 0x0000001du,
-    0x00040020u, 0x0000001fu, 0x00000003u, 0x0000001eu, 0x0004003bu, 0x0000001fu, 0x00000020u, 0x00000003u,
-    0x0004002bu, 0x0000000au, 0x00000021u, 0x00000000u, 0x0004002bu, 0x00000006u, 0x00000023u, 0x40000000u,
-    0x0004002bu, 0x00000006u, 0x00000025u, 0x3f800000u, 0x0004002bu, 0x00000006u, 0x00000028u, 0x00000000u,
-    0x00040020u, 0x0000002cu, 0x00000003u, 0x0000001au, 0x00050036u, 0x00000002u, 0x00000004u, 0x00000000u,
-    0x00000003u, 0x000200f8u, 0x00000005u, 0x0004003bu, 0x00000008u, 0x00000009u, 0x00000007u, 0x0004003du,
-    0x0000000au, 0x0000000du, 0x0000000cu, 0x000500c4u, 0x0000000au, 0x0000000fu, 0x0000000du, 0x0000000eu,
-    0x000500c7u, 0x0000000au, 0x00000011u, 0x0000000fu, 0x00000010u, 0x0004006fu, 0x00000006u, 0x00000012u,
-    0x00000011u, 0x0004003du, 0x0000000au, 0x00000013u, 0x0000000cu, 0x000500c7u, 0x0000000au, 0x00000014u,
-    0x00000013u, 0x00000010u, 0x0004006fu, 0x00000006u, 0x00000015u, 0x00000014u, 0x00050050u, 0x00000007u,
-    0x00000016u, 0x00000012u, 0x00000015u, 0x0003003eu, 0x00000009u, 0x00000016u, 0x0004003du, 0x00000007u,
-    0x00000019u, 0x00000009u, 0x0003003eu, 0x00000018u, 0x00000019u, 0x0004003du, 0x00000007u, 0x00000022u,
-    0x00000009u, 0x0005008eu, 0x00000007u, 0x00000024u, 0x00000022u, 0x00000023u, 0x00050050u, 0x00000007u,
-    0x00000026u, 0x00000025u, 0x00000025u, 0x00050083u, 0x00000007u, 0x00000027u, 0x00000024u, 0x00000026u,
-    0x00050051u, 0x00000006u, 0x00000029u, 0x00000027u, 0x00000000u, 0x00050051u, 0x00000006u, 0x0000002au,
-    0x00000027u, 0x00000001u, 0x00070050u, 0x0000001au, 0x0000002bu, 0x00000029u, 0x0000002au, 0x00000028u,
-    0x00000025u, 0x00050041u, 0x0000002cu, 0x0000002du, 0x00000020u, 0x00000021u, 0x0003003eu, 0x0000002du,
-    0x0000002bu, 0x000100fdu, 0x00010038u,
-};
-static const uint32_t bg_frag[] = {
-    0x07230203u, 0x00010000u, 0x0008000bu, 0x0000007au, 0x00000000u, 0x00020011u, 0x00000001u, 0x0006000bu,
-    0x00000001u, 0x4c534c47u, 0x6474732eu, 0x3035342eu, 0x00000000u, 0x0003000eu, 0x00000000u, 0x00000001u,
-    0x0007000fu, 0x00000004u, 0x00000004u, 0x6e69616du, 0x00000000u, 0x0000000bu, 0x0000003du, 0x00030010u,
-    0x00000004u, 0x00000007u, 0x00030003u, 0x00000002u, 0x000001c2u, 0x00040005u, 0x00000004u, 0x6e69616du,
-    0x00000000u, 0x00030005u, 0x00000009u, 0x00007675u, 0x00030005u, 0x0000000bu, 0x00565576u, 0x00030005u,
-    0x0000000du, 0x00004350u, 0x00060006u, 0x0000000du, 0x00000000u, 0x735f7675u, 0x656c6163u, 0x00000000u,
-    0x00060006u, 0x0000000du, 0x00000001u, 0x6f5f7675u, 0x65736666u, 0x00000074u, 0x00050006u, 0x0000000du,
-    0x00000002u, 0x6361706fu, 0x00797469u, 0x00040006u, 0x0000000du, 0x00000003u, 0x006d6964u, 0x00060006u,
-    0x0000000du, 0x00000004u, 0x6e676976u, 0x65747465u, 0x00000000u, 0x00050006u, 0x0000000du, 0x00000005u,
-    0x646e6977u, 0x0000776fu, 0x00030005u, 0x0000000fu, 0x00006370u, 0x00050005u, 0x0000003du, 0x4374756fu,
-    0x726f6c6fu, 0x00000000u, 0x00030005u, 0x00000041u, 0x00000063u, 0x00030005u, 0x00000045u, 0x00786574u,
-    0x00030005u, 0x00000049u, 0x00000076u, 0x00040005u, 0x00000053u, 0x64616873u, 0x00000065u, 0x00030005u,
-    0x00000062u, 0x00000061u, 0x00040047u, 0x0000000bu, 0x0000001eu, 0x00000000u, 0x00030047u, 0x0000000du,
-    0x00000002u, 0x00050048u, 0x0000000du, 0x00000000u, 0x00000023u, 0x00000000u, 0x00050048u, 0x0000000du,
-    0x00000001u, 0x00000023u, 0x00000008u, 0x00050048u, 0x0000000du, 0x00000002u, 0x00000023u, 0x00000010u,
-    0x00050048u, 0x0000000du, 0x00000003u, 0x00000023u, 0x00000014u, 0x00050048u, 0x0000000du, 0x00000004u,
-    0x00000023u, 0x00000018u, 0x00050048u, 0x0000000du, 0x00000005u, 0x00000023u, 0x0000001cu, 0x00040047u,
-    0x0000003du, 0x0000001eu, 0x00000000u, 0x00040047u, 0x00000045u, 0x00000021u, 0x00000000u, 0x00040047u,
-    0x00000045u, 0x00000022u, 0x00000000u, 0x00020013u, 0x00000002u, 0x00030021u, 0x00000003u, 0x00000002u,
-    0x00030016u, 0x00000006u, 0x00000020u, 0x00040017u, 0x00000007u, 0x00000006u, 0x00000002u, 0x00040020u,
-    0x00000008u, 0x00000007u, 0x00000007u, 0x00040020u, 0x0000000au, 0x00000001u, 0x00000007u, 0x0004003bu,
-    0x0000000au, 0x0000000bu, 0x00000001u, 0x0008001eu, 0x0000000du, 0x00000007u, 0x00000007u, 0x00000006u,
-    0x00000006u, 0x00000006u, 0x00000006u, 0x00040020u, 0x0000000eu, 0x00000009u, 0x0000000du, 0x0004003bu,
-    0x0000000eu, 0x0000000fu, 0x00000009u, 0x00040015u, 0x00000010u, 0x00000020u, 0x00000001u, 0x0004002bu,
-    0x00000010u, 0x00000011u, 0x00000000u, 0x00040020u, 0x00000012u, 0x00000009u, 0x00000007u, 0x0004002bu,
-    0x00000010u, 0x00000016u, 0x00000001u, 0x00020014u, 0x0000001au, 0x00040015u, 0x0000001bu, 0x00000020u,
-    0x00000000u, 0x0004002bu, 0x0000001bu, 0x0000001cu, 0x00000000u, 0x00040020u, 0x0000001du, 0x00000007u,
-    0x00000006u, 0x0004002bu, 0x00000006u, 0x00000020u, 0x00000000u, 0x0004002bu, 0x00000006u, 0x00000027u,
-    0x3f800000u, 0x0004002bu, 0x0000001bu, 0x0000002du, 0x00000001u, 0x00040017u, 0x0000003bu, 0x00000006u,
-    0x00000004u, 0x00040020u, 0x0000003cu, 0x00000003u, 0x0000003bu, 0x0004003bu, 0x0000003cu, 0x0000003du,
-    0x00000003u, 0x0007002cu, 0x0000003bu, 0x0000003eu, 0x00000020u, 0x00000020u, 0x00000020u, 0x00000020u,
-    0x00040020u, 0x00000040u, 0x00000007u, 0x0000003bu, 0x00090019u, 0x00000042u, 0x00000006u, 0x00000001u,
-    0x00000000u, 0x00000000u, 0x00000000u, 0x00000001u, 0x00000000u, 0x0003001bu, 0x00000043u, 0x00000042u,
-    0x00040020u, 0x00000044u, 0x00000000u, 0x00000043u, 0x0004003bu, 0x00000044u, 0x00000045u, 0x00000000u,
-    0x0004002bu, 0x00000006u, 0x0000004bu, 0x3f000000u, 0x0004002bu, 0x00000006u, 0x0000004eu, 0x40000000u,
-    0x0004002bu, 0x00000006u, 0x00000051u, 0x3f3504f3u, 0x0004002bu, 0x00000010u, 0x00000054u, 0x00000003u,
-    0x00040020u, 0x00000055u, 0x00000009u, 0x00000006u, 0x0004002bu, 0x00000010u, 0x00000059u, 0x00000004u,
-    0x0004002bu, 0x00000006u, 0x0000005cu, 0x3ee66666u, 0x0004002bu, 0x0000001bu, 0x00000063u, 0x00000003u,
-    0x0004002bu, 0x00000010u, 0x00000066u, 0x00000002u, 0x0004002bu, 0x00000010u, 0x0000006au, 0x00000005u,
-    0x00040017u, 0x0000006eu, 0x00000006u, 0x00000003u, 0x00050036u, 0x00000002u, 0x00000004u, 0x00000000u,
-    0x00000003u, 0x000200f8u, 0x00000005u, 0x0004003bu, 0x00000008u, 0x00000009u, 0x00000007u, 0x0004003bu,
-    0x00000040u, 0x00000041u, 0x00000007u, 0x0004003bu, 0x0000001du, 0x00000049u, 0x00000007u, 0x0004003bu,
-    0x0000001du, 0x00000053u, 0x00000007u, 0x0004003bu, 0x0000001du, 0x00000062u, 0x00000007u, 0x0004003du,
-    0x00000007u, 0x0000000cu, 0x0000000bu, 0x00050041u, 0x00000012u, 0x00000013u, 0x0000000fu, 0x00000011u,
-    0x0004003du, 0x00000007u, 0x00000014u, 0x00000013u, 0x00050085u, 0x00000007u, 0x00000015u, 0x0000000cu,
-    0x00000014u, 0x00050041u, 0x00000012u, 0x00000017u, 0x0000000fu, 0x00000016u, 0x0004003du, 0x00000007u,
-    0x00000018u, 0x00000017u, 0x00050081u, 0x00000007u, 0x00000019u, 0x00000015u, 0x00000018u, 0x0003003eu,
-    0x00000009u, 0x00000019u, 0x00050041u, 0x0000001du, 0x0000001eu, 0x00000009u, 0x0000001cu, 0x0004003du,
-    0x00000006u, 0x0000001fu, 0x0000001eu, 0x000500b8u, 0x0000001au, 0x00000021u, 0x0000001fu, 0x00000020u,
-    0x000400a8u, 0x0000001au, 0x00000022u, 0x00000021u, 0x000300f7u, 0x00000024u, 0x00000000u, 0x000400fau,
-    0x00000022u, 0x00000023u, 0x00000024u, 0x000200f8u, 0x00000023u, 0x00050041u, 0x0000001du, 0x00000025u,
-    0x00000009u, 0x0000001cu, 0x0004003du, 0x00000006u, 0x00000026u, 0x00000025u, 0x000500bau, 0x0000001au,
-    0x00000028u, 0x00000026u, 0x00000027u, 0x000200f9u, 0x00000024u, 0x000200f8u, 0x00000024u, 0x000700f5u,
-    0x0000001au, 0x00000029u, 0x00000021u, 0x00000005u, 0x00000028u, 0x00000023u, 0x000400a8u, 0x0000001au,
-    0x0000002au, 0x00000029u, 0x000300f7u, 0x0000002cu, 0x00000000u, 0x000400fau, 0x0000002au, 0x0000002bu,
-    0x0000002cu, 0x000200f8u, 0x0000002bu, 0x00050041u, 0x0000001du, 0x0000002eu, 0x00000009u, 0x0000002du,
-    0x0004003du, 0x00000006u, 0x0000002fu, 0x0000002eu, 0x000500b8u, 0x0000001au, 0x00000030u, 0x0000002fu,
-    0x00000020u, 0x000200f9u, 0x0000002cu, 0x000200f8u, 0x0000002cu, 0x000700f5u, 0x0000001au, 0x00000031u,
-    0x00000029u, 0x00000024u, 0x00000030u, 0x0000002bu, 0x000400a8u, 0x0000001au, 0x00000032u, 0x00000031u,
-    0x000300f7u, 0x00000034u, 0x00000000u, 0x000400fau, 0x00000032u, 0x00000033u, 0x00000034u, 0x000200f8u,
-    0x00000033u, 0x00050041u, 0x0000001du, 0x00000035u, 0x00000009u, 0x0000002du, 0x0004003du, 0x00000006u,
-    0x00000036u, 0x00000035u, 0x000500bau, 0x0000001au, 0x00000037u, 0x00000036u, 0x00000027u, 0x000200f9u,
-    0x00000034u, 0x000200f8u, 0x00000034u, 0x000700f5u, 0x0000001au, 0x00000038u, 0x00000031u, 0x0000002cu,
-    0x00000037u, 0x00000033u, 0x000300f7u, 0x0000003au, 0x00000000u, 0x000400fau, 0x00000038u, 0x00000039u,
-    0x0000003au, 0x000200f8u, 0x00000039u, 0x0003003eu, 0x0000003du, 0x0000003eu, 0x000100fdu, 0x000200f8u,
-    0x0000003au, 0x0004003du, 0x00000043u, 0x00000046u, 0x00000045u, 0x0004003du, 0x00000007u, 0x00000047u,
-    0x00000009u, 0x00050057u, 0x0000003bu, 0x00000048u, 0x00000046u, 0x00000047u, 0x0003003eu, 0x00000041u,
-    0x00000048u, 0x0004003du, 0x00000007u, 0x0000004au, 0x0000000bu, 0x00050050u, 0x00000007u, 0x0000004cu,
-    0x0000004bu, 0x0000004bu, 0x00050083u, 0x00000007u, 0x0000004du, 0x0000004au, 0x0000004cu, 0x0005008eu,
-    0x00000007u, 0x0000004fu, 0x0000004du, 0x0000004eu, 0x0006000cu, 0x00000006u, 0x00000050u, 0x00000001u,
-    0x00000042u, 0x0000004fu, 0x00050085u, 0x00000006u, 0x00000052u, 0x00000050u, 0x00000051u, 0x0003003eu,
-    0x00000049u, 0x00000052u, 0x00050041u, 0x00000055u, 0x00000056u, 0x0000000fu, 0x00000054u, 0x0004003du,
-    0x00000006u, 0x00000057u, 0x00000056u, 0x00050083u, 0x00000006u, 0x00000058u, 0x00000027u, 0x00000057u,
-    0x00050041u, 0x00000055u, 0x0000005au, 0x0000000fu, 0x00000059u, 0x0004003du, 0x00000006u, 0x0000005bu,
-    0x0000005au, 0x0004003du, 0x00000006u, 0x0000005du, 0x00000049u, 0x0008000cu, 0x00000006u, 0x0000005eu,
-    0x00000001u, 0x00000031u, 0x0000005cu, 0x00000027u, 0x0000005du, 0x00050085u, 0x00000006u, 0x0000005fu,
-    0x0000005bu, 0x0000005eu, 0x00050083u, 0x00000006u, 0x00000060u, 0x00000027u, 0x0000005fu, 0x00050085u,
-    0x00000006u, 0x00000061u, 0x00000058u, 0x00000060u, 0x0003003eu, 0x00000053u, 0x00000061u, 0x00050041u,
-    0x0000001du, 0x00000064u, 0x00000041u, 0x00000063u, 0x0004003du, 0x00000006u, 0x00000065u, 0x00000064u,
-    0x00050041u, 0x00000055u, 0x00000067u, 0x0000000fu, 0x00000066u, 0x0004003du, 0x00000006u, 0x00000068u,
-    0x00000067u, 0x00050085u, 0x00000006u, 0x00000069u, 0x00000065u, 0x00000068u, 0x00050041u, 0x00000055u,
-    0x0000006bu, 0x0000000fu, 0x0000006au, 0x0004003du, 0x00000006u, 0x0000006cu, 0x0000006bu, 0x00050085u,
-    0x00000006u, 0x0000006du, 0x00000069u, 0x0000006cu, 0x0003003eu, 0x00000062u, 0x0000006du, 0x0004003du,
-    0x0000003bu, 0x0000006fu, 0x00000041u, 0x0008004fu, 0x0000006eu, 0x00000070u, 0x0000006fu, 0x0000006fu,
-    0x00000000u, 0x00000001u, 0x00000002u, 0x0004003du, 0x00000006u, 0x00000071u, 0x00000053u, 0x0005008eu,
-    0x0000006eu, 0x00000072u, 0x00000070u, 0x00000071u, 0x0004003du, 0x00000006u, 0x00000073u, 0x00000062u,
-    0x0005008eu, 0x0000006eu, 0x00000074u, 0x00000072u, 0x00000073u, 0x0004003du, 0x00000006u, 0x00000075u,
-    0x00000062u, 0x00050051u, 0x00000006u, 0x00000076u, 0x00000074u, 0x00000000u, 0x00050051u, 0x00000006u,
-    0x00000077u, 0x00000074u, 0x00000001u, 0x00050051u, 0x00000006u, 0x00000078u, 0x00000074u, 0x00000002u,
-    0x00070050u, 0x0000003bu, 0x00000079u, 0x00000076u, 0x00000077u, 0x00000078u, 0x00000075u, 0x0003003eu,
-    0x0000003du, 0x00000079u, 0x000100fdu, 0x00010038u,
-};
-#endif
 /* --- Vulkan renderer (formerly src/render_vk.c) --- */
 
 
 
-#include <GLFW/glfw3.h>
-#include <setjmp.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
 
 #if defined(__linux__)
-#include <dirent.h>
-#include <unistd.h>
 #endif
 
 #define STB_IMAGE_IMPLEMENTATION
@@ -9544,7 +7576,9 @@ static void walk_files(WalkCtx* ctx, const char* rel, uint32_t depth,
             else if (mode == 2)
             {
                 Document tmp;
-                if (doc_init(&tmp, 64u << 20) && doc_load_file(&tmp, full))
+                bool ok = doc_init(&tmp, 64u << 20);
+                if (ok) ok = doc_load_file(&tmp, full);
+                if (ok)
                 {
                     QuillSymbol syms[256];
                     uint32_t ns = syntax_symbols(tmp.syntax, &tmp.q, syms, 256u), i;
@@ -9556,7 +7590,8 @@ static void walk_files(WalkCtx* ctx, const char* rel, uint32_t depth,
                                  picker_fuzzy_score(ctx->query, syms[i].name));
                     }
                 }
-                doc_destroy(&tmp);
+                if (ok) doc_destroy(&tmp);
+                else if (mu_quill_live(&tmp.q)) doc_destroy(&tmp);
             }
         }
         if ((*n & 63u) == 0u && walk_cancelled(ctx->p, ctx->gen))
@@ -9607,6 +7642,15 @@ static void* picker_worker(void* arg)
         pthread_mutex_unlock(&p->mu);
     }
     return NULL;
+}
+
+static void cancel_job(Picker* p)
+{
+    pthread_mutex_lock(&p->mu);
+    p->generation++;
+    p->job_pending = false;
+    p->job_done = false;
+    pthread_mutex_unlock(&p->mu);
 }
 
 static void start_job(Picker* p, PickerSource src)
@@ -9703,6 +7747,7 @@ void picker_set_doc(Picker* p, Document* doc) { p->doc = doc; }
 void picker_open_items(Picker* p, PickerSource src, const PickerItem* items, uint32_t n)
 {
     uint32_t i;
+    cancel_job(p);
     p->open = true;
     p->accepted = false;
     p->source = src;
@@ -9717,6 +7762,7 @@ void picker_open_items(Picker* p, PickerSource src, const PickerItem* items, uin
 
 void picker_open(Picker* p, PickerSource src)
 {
+    cancel_job(p);
     p->open = true;
     p->accepted = false;
     p->source = src;
@@ -9832,10 +7878,7 @@ void picker_close(Picker* p)
 {
     if (!p) return;
     p->open = false;
-    pthread_mutex_lock(&p->mu);
-    p->generation++;
-    p->job_pending = false;
-    pthread_mutex_unlock(&p->mu);
+    cancel_job(p);
 }
 
 /* Returns the index of the item at screen coordinates (x, y), or -1 if outside
@@ -9906,12 +7949,9 @@ static void query_changed(Picker* p)
 void picker_char(Picker* p, unsigned int cp)
 {
     char utf8[4];
-    uint32_t n = 0u;
+    uint32_t n;
     if (!p->open) return;
-    if (cp < 0x80u) utf8[n++] = (char)cp;
-    else if (cp < 0x800u) { utf8[n++] = (char)(0xC0u | (cp >> 6)); utf8[n++] = (char)(0x80u | (cp & 63)); }
-    else if (cp < 0x10000u) { utf8[n++] = (char)(0xE0u | (cp >> 12)); utf8[n++] = (char)(0x80u | ((cp >> 6) & 63)); utf8[n++] = (char)(0x80u | (cp & 63)); }
-    else { utf8[n++] = (char)(0xF0u | (cp >> 18)); utf8[n++] = (char)(0x80u | ((cp >> 12) & 63)); utf8[n++] = (char)(0x80u | ((cp >> 6) & 63)); utf8[n++] = (char)(0x80u | (cp & 63)); }
+    n = quill_utf8_encode(cp, utf8);
     if (p->query_len + n >= sizeof p->query) return;
     memcpy(p->query + p->query_len, utf8, n);
     p->query_len += n;
@@ -10086,9 +8126,6 @@ void picker_render(const Picker* p, FontSystem* fs, DrawList* dl, uint32_t width
         }
     }
 }
-#include <unistd.h>
-#include <sys/stat.h>
-#include <limits.h>
 
 /* Expand a leading ~/ against $HOME. Load/save-time only. */
 static void expand_session_home(const char* in, char* out, size_t outsz)
@@ -10235,18 +8272,7 @@ uint32_t session_load(const char* path, BufferManager* bm)
     return count;
 }
 
-#include <vterm.h>
-#include <vterm_keycodes.h>
-#include <GLFW/glfw3.h>
 
-#include <pty.h>
-#include <unistd.h>
-#include <fcntl.h>
-#include <errno.h>
-#include <signal.h>
-#include <sys/ioctl.h>
-#include <sys/wait.h>
-#include <math.h>
 
 #define TERM_MAX_COLS    512u
 #define TERM_MAX_ROWS    256u
@@ -10587,40 +8613,43 @@ void terminal_destroy(Terminal* t)
 void terminal_resize(Terminal* t, uint32_t cols, uint32_t rows)
 {
     struct winsize ws;
+    TermCell* new_grid;
+    TermCell* new_sb = t->scrollback;
+    uint32_t old_sb_head = t->sb_head, old_sb_count = t->sb_count;
     if (!t || cols == 0u || rows == 0u) return;
     if (cols > TERM_MAX_COLS) cols = TERM_MAX_COLS;
     if (rows > TERM_MAX_ROWS) rows = TERM_MAX_ROWS;
     if (cols == t->cols && rows == t->rows) return;
 
+    /* Allocate both buffers before touching state: a failed resize must leave
+     * the old grid/scrollback usable instead of swapping in NULL. */
+    new_grid = (TermCell*)MU_CALLOC((size_t)rows * cols, sizeof *new_grid);
+    if (!new_grid) return;
     if (cols != t->cols)
     {
-        TermCell* new_sb = (TermCell*)MU_CALLOC((size_t)TERM_SCROLLBACK * cols, sizeof *new_sb);
-        if (new_sb)
+        new_sb = (TermCell*)MU_CALLOC((size_t)TERM_SCROLLBACK * cols, sizeof *new_sb);
+        if (!new_sb) { MU_FREE(new_grid); return; }
         {
-            if (t->scrollback && t->sb_count > 0u)
+            uint32_t k;
+            uint32_t copy_cols = cols < t->cols ? cols : t->cols;
+            for (k = 0u; k < old_sb_count; ++k)
             {
-                uint32_t k;
-                uint32_t copy_cols = cols < t->cols ? cols : t->cols;
-                for (k = 0u; k < t->sb_count; ++k)
-                {
-                    uint32_t old_idx = (t->sb_head + TERM_SCROLLBACK - t->sb_count + k) % TERM_SCROLLBACK;
-                    const TermCell* src = t->scrollback + (size_t)old_idx * t->cols;
-                    TermCell* dst = new_sb + (size_t)k * cols;
-                    memcpy(dst, src, copy_cols * sizeof(TermCell));
-                }
-                t->sb_head = t->sb_count % TERM_SCROLLBACK;
+                uint32_t old_idx = (old_sb_head + TERM_SCROLLBACK - old_sb_count + k) % TERM_SCROLLBACK;
+                const TermCell* src = t->scrollback + (size_t)old_idx * t->cols;
+                TermCell* dst = new_sb + (size_t)k * cols;
+                memcpy(dst, src, copy_cols * sizeof(TermCell));
             }
-            else
-            {
-                t->sb_head = 0u;
-                t->sb_count = 0u;
-            }
-            MU_FREE(t->scrollback);
-            t->scrollback = new_sb;
         }
     }
     MU_FREE(t->grid);
-    t->grid = (TermCell*)MU_CALLOC((size_t)rows * cols, sizeof *t->grid);
+    t->grid = new_grid;
+    if (cols != t->cols)
+    {
+        MU_FREE(t->scrollback);
+        t->scrollback = new_sb;
+        t->sb_head = old_sb_count % TERM_SCROLLBACK;
+        t->sb_count = old_sb_count;
+    }
     t->cols = cols;
     t->rows = rows;
     t->selection_active = false;
@@ -10846,6 +8875,7 @@ void terminal_scroll_wheel(Terminal* t, int lines)
         for (i = 0; i < count; ++i)
         {
             vterm_mouse_button(t->vt, btn, true, VTERM_MOD_NONE);
+            vterm_mouse_button(t->vt, btn, false, VTERM_MOD_NONE);
         }
         return;
     }
@@ -10887,29 +8917,6 @@ static void term_emit_glyph(DrawList* dl, float x, float y, const AtlasEntry* e,
     q->u1 = (float)(e->x + e->w) / (float)aw;
     q->v1 = (float)(e->y + e->h) / (float)ah;
     q->r = c[0]; q->g = c[1]; q->b = c[2]; q->a = c[3];
-}
-
-static uint32_t encode_utf8(uint32_t cp, uint8_t out[4])
-{
-    if (cp < 0x80u) { out[0] = (uint8_t)cp; return 1u; }
-    if (cp < 0x800u)
-    {
-        out[0] = (uint8_t)(0xC0u | (cp >> 6));
-        out[1] = (uint8_t)(0x80u | (cp & 0x3Fu));
-        return 2u;
-    }
-    if (cp < 0x10000u)
-    {
-        out[0] = (uint8_t)(0xE0u | (cp >> 12));
-        out[1] = (uint8_t)(0x80u | ((cp >> 6) & 0x3Fu));
-        out[2] = (uint8_t)(0x80u | (cp & 0x3Fu));
-        return 3u;
-    }
-    out[0] = (uint8_t)(0xF0u | (cp >> 18));
-    out[1] = (uint8_t)(0x80u | ((cp >> 12) & 0x3Fu));
-    out[2] = (uint8_t)(0x80u | ((cp >> 6) & 0x3Fu));
-    out[3] = (uint8_t)(0x80u | (cp & 0x3Fu));
-    return 4u;
 }
 
 /* The scrollback/live line shown at viewport row i. */
@@ -10954,22 +8961,12 @@ char* terminal_selection_text(const Terminal* t)
             uint32_t cp = line[c].cp;
             if (line[c].width == 0u) continue;
             if (cp == 0u || cp == UINT32_MAX || cp < 0x20u) cp = ' ';
-            at += encode_utf8(cp, (uint8_t*)out + at);
+            at += quill_utf8_encode(cp, out + at);
         }
         while (at > row_start && out[at - 1u] == ' ') at--;
     }
     out[at] = 0;
     return out;
-}
-
-static bool cell_selected(const Terminal* t, uint32_t row, uint32_t col)
-{
-    uint32_t lo, hi, cell;
-    if (!t->selection_active) return false;
-    lo = t->sel_anchor < t->sel_cursor ? t->sel_anchor : t->sel_cursor;
-    hi = t->sel_anchor < t->sel_cursor ? t->sel_cursor : t->sel_anchor;
-    cell = row * t->cols + col;
-    return cell >= lo && cell <= hi;
 }
 
 /* Shape one cell's codepoint and emit it at a fixed grid position. Per-cell
@@ -10978,13 +8975,14 @@ static void draw_cell_glyph(Terminal* t, FontSystem* fs, DrawList* dl,
                             const TermCell* cell, float cx, float ry,
                             float baseline, const float fg[4])
 {
-    uint8_t utf8[4];
+    char utf8[4];
     uint32_t len, j, n;
     const ShapedGlyph* g;
     (void)t;
-    if (cell->width == 0u || cell->cp == 0u || cell->cp == UINT32_MAX || cell->cp < 0x20u) return;
-    len = encode_utf8(cell->cp, utf8);
-    n = font_shape_line(fs, utf8, len, 1u, &g);
+    if (cell->width == 0u || cell->cp == 0u || cell->cp == UINT32_MAX ||
+        cell->cp < 0x20u || cell->cp == ' ') return;
+    len = quill_utf8_encode(cell->cp, utf8);
+    n = font_shape_line(fs, (const uint8_t*)utf8, len, 1u, &g);
     for (j = 0u; j < n; ++j)
     {
         const AtlasEntry* e = font_atlas_get(fs, g[j].face, g[j].glyph, 0u);
@@ -11009,36 +9007,56 @@ void terminal_render(Terminal* t, FontSystem* fs, DrawList* dl,
     quill_color_linear(TERM_RGBA(t->default_bg), bg);
     frame_rect(dl, x, y, w, h, bg);
 
-    for (i = 0u; i < t->rows; ++i)
     {
-        const TermCell* line = viewport_line(t, i);
-        float ry = y + (float)i * lh;
-        if (ry >= y + h) break;
-        for (c = 0u; c < t->cols; ++c)
+        uint32_t sel_lo = 0u, sel_hi = 0u;
+        bool has_sel = t->selection_active;
+        float sel[4];
+        uint32_t prev_fg = UINT32_MAX, prev_bg = UINT32_MAX;
+        float prev_fg_lin[4], prev_bg_lin[4];
+        if (has_sel)
         {
-            const TermCell* cell = &line[c];
-            float cx = x + (float)c * advance;
-            float cw = advance * (cell->width == 2u ? 2.0f : 1.0f);
-            float fg[4];
-            if (cx >= x + w) break;
-            if (cell->bg != t->default_bg)
+            sel_lo = t->sel_anchor < t->sel_cursor ? t->sel_anchor : t->sel_cursor;
+            sel_hi = t->sel_anchor < t->sel_cursor ? t->sel_cursor : t->sel_anchor;
+            quill_color_linear(QUILL_THEME.selection, sel);
+        }
+        for (i = 0u; i < t->rows; ++i)
+        {
+            const TermCell* line = viewport_line(t, i);
+            float ry = y + (float)i * lh;
+            uint32_t row0 = i * t->cols;
+            if (ry >= y + h) break;
+            for (c = 0u; c < t->cols; ++c)
             {
-                float cb[4];
-                quill_color_linear(TERM_RGBA(cell->bg), cb);
-                frame_rect(dl, cx, ry, cw, lh, cb);
+                const TermCell* cell = &line[c];
+                float cx = x + (float)c * advance;
+                float cw = advance * (cell->width == 2u ? 2.0f : 1.0f);
+                if (cx >= x + w) break;
+                if (cell->bg != t->default_bg)
+                {
+                    if (cell->bg != prev_bg)
+                    {
+                        quill_color_linear(TERM_RGBA(cell->bg), prev_bg_lin);
+                        prev_bg = cell->bg;
+                    }
+                    frame_rect(dl, cx, ry, cw, lh, prev_bg_lin);
+                }
+                if (has_sel)
+                {
+                    uint32_t cc = row0 + c;
+                    if (cc >= sel_lo && cc <= sel_hi)
+                        frame_rect(dl, cx, ry, cw, lh, sel);
+                }
+                if (cell->fg != prev_fg)
+                {
+                    quill_color_linear(TERM_RGBA(cell->fg), prev_fg_lin);
+                    prev_fg = cell->fg;
+                }
+                draw_cell_glyph(t, fs, dl, cell, cx, ry, baseline, prev_fg_lin);
+                if (cell->attrs & TERM_ATTR_UNDERLINE)
+                    frame_rect(dl, cx, ry + lh - 2.0f, cw, 1.0f, prev_fg_lin);
+                if (cell->attrs & TERM_ATTR_STRIKE)
+                    frame_rect(dl, cx, ry + lh * 0.5f, cw, 1.0f, prev_fg_lin);
             }
-            if (cell_selected(t, i, c))
-            {
-                float sel[4];
-                quill_color_linear(QUILL_THEME.selection, sel);
-                frame_rect(dl, cx, ry, cw, lh, sel);
-            }
-            quill_color_linear(TERM_RGBA(cell->fg), fg);
-            draw_cell_glyph(t, fs, dl, cell, cx, ry, baseline, fg);
-            if (cell->attrs & TERM_ATTR_UNDERLINE)
-                frame_rect(dl, cx, ry + lh - 2.0f, cw, 1.0f, fg);
-            if (cell->attrs & TERM_ATTR_STRIKE)
-                frame_rect(dl, cx, ry + lh * 0.5f, cw, 1.0f, fg);
         }
     }
 
@@ -11820,9 +9838,6 @@ void vfx_render(const VfxState* v, const MotionConfig* cfg, DrawList* dl,
     }
 }
 
-#include <ctype.h>
-#include <stdio.h>
-#include <string.h>
 
 /* MuKey (logical, platform-free) -> GLFW key code. Indexed by MuKey; order
  * must match the MuKey enum in mu/mu_input.h. */
@@ -12067,12 +10082,6 @@ bool platform_create_surface(const Platform *p, VkInstance instance,
     return true;
 }
 
-#include <GLFW/glfw3.h>
-#include <stdlib.h>
-#include <string.h>
-#include <stdio.h>
-#include <sys/stat.h>
-#include <ctype.h>
 
 typedef struct App
 {
@@ -12112,9 +10121,16 @@ typedef struct App
     CursorAnim    cursor_anim[QUILL_MAX_CURSORS];
     VfxState      vfx;
     bool          search_open;
+    int           search_focus;      /* 0 = find field, 1 = replace field */
     char          search_query[256];
     uint32_t      search_len;
+    char          replace_query[256];
+    uint32_t      replace_len;
     int           search_dir;
+    uint32_t      search_matches;
+    bool          search_match_capped;
+    char          status_msg[256];
+    uint64_t      status_msg_until;
     Terminal*     term;
     bool          term_active;
     bool          term_esc_pending;  /* saw Ctrl-\, waiting for Ctrl-n to exit */
@@ -12154,6 +10170,17 @@ static const char SAMPLE_C[] =
 static uint64_t app_now_ms(void)
 {
     return (uint64_t)(mu_time_now() * 1000.0 / mu_time_freq());
+}
+
+static void app_status(App* a, const char* fmt, ...)
+{
+    va_list ap;
+    if (!a) return;
+    va_start(ap, fmt);
+    vsnprintf(a->status_msg, sizeof a->status_msg, fmt, ap);
+    va_end(ap);
+    a->status_msg_until = app_now_ms() + 2500u;
+    a->redraw = true;
 }
 
 static void note_edit(App* a)
@@ -12721,6 +10748,39 @@ static void accept_picker(App* a)
     a->redraw = true;
 }
 
+static void search_count_refresh(App* a)
+{
+    SearchRange tmp[1024];
+    uint32_t n = 0u;
+    if (a && a->doc && a->search_query[0])
+        n = quill_find_all(a->doc, a->search_query, 0u, a->doc->q.text_len, tmp, 1024u);
+    if (!a) return;
+    a->search_matches = n;
+    a->search_match_capped = n >= 1024u;
+}
+
+static void open_search_panel(App* a, int focus, int dir, const char* find)
+{
+    size_t n;
+    a->search_open = true;
+    a->search_focus = focus ? 1 : 0;
+    a->search_dir = dir < 0 ? -1 : 1;
+    a->search_len = 0u;
+    a->search_query[0] = 0;
+    a->replace_len = 0u;
+    a->replace_query[0] = 0;
+    if (find && find[0])
+    {
+        n = strlen(find);
+        if (n >= sizeof a->search_query) n = sizeof a->search_query - 1u;
+        memcpy(a->search_query, find, n);
+        a->search_query[n] = 0;
+        a->search_len = (uint32_t)n;
+    }
+    search_count_refresh(a);
+    a->redraw = true;
+}
+
 static void handle_request(App* a)
 {
     QRequest r = a->modal.request;
@@ -12741,13 +10801,18 @@ static void handle_request(App* a)
     case QREQ_PICKER_KEYMAPS: open_picker_source(a, PSRC_KEYMAPS, 0u); break;
     case QREQ_PICKER_HELP: open_picker_source(a, PSRC_HELP, 0u); break;
     case QREQ_SEARCH_FWD:
-    case QREQ_SEARCH_REV:
-        a->search_open = true;
-        a->search_len = 0u;
-        a->search_query[0] = 0;
-        a->search_dir = r == QREQ_SEARCH_FWD ? 1 : -1;
+        open_search_panel(a, 0, 1, NULL);
         break;
-    case QREQ_SAVE: doc_save_file(a->doc, NULL); break;
+    case QREQ_SEARCH_REV:
+        open_search_panel(a, 0, -1, NULL);
+        break;
+    case QREQ_SEARCH_REPLACE:
+        open_search_panel(a, 1, 1, a->modal.search);
+        break;
+    case QREQ_SAVE:
+        if (doc_save_file(a->doc, NULL))
+            app_status(a, "Saved %s", a->doc->path[0] ? a->doc->path : "buffer");
+        break;
     case QREQ_QUIT: if (a->window) glfwSetWindowShouldClose(a->window, 1); break;
     case QREQ_TOGGLE_LINE_NUMBERS: a->params.line_numbers = !a->params.line_numbers; break;
     case QREQ_SCROLL_CENTER: set_target_top(a, (float)c.line - (float)rows * 0.5f); break;
@@ -12773,29 +10838,195 @@ static void handle_request(App* a)
     a->redraw = true;
 }
 
+static bool text_equals_query(const Document* d, uint32_t s, uint32_t e, const char* q)
+{
+    uint32_t ql = (uint32_t)strlen(q), i;
+    char buf[256];
+    bool cs;
+    if (ql == 0u || e - s != ql || ql >= sizeof buf) return false;
+    mu_quill_text(&d->q, s, ql, buf);
+    buf[ql] = 0;
+    cs = quill_smartcase(q);
+    if (cs) return memcmp(buf, q, ql) == 0;
+    for (i = 0u; i < ql; ++i)
+        if (lower_ascii((uint8_t)buf[i]) != lower_ascii((uint8_t)q[i]))
+            return false;
+    return true;
+}
+
+static bool search_panel_find_next(App* a, int dir)
+{
+    uint32_t ql, from, s = 0u, e = 0u;
+    SelCursor* p;
+    if (!a->doc || !a->search_query[0])
+    {
+        app_status(a, "Search: type a query");
+        return false;
+    }
+    ql = (uint32_t)strlen(a->search_query);
+    modal_search_set(&a->modal, a->search_query, dir);
+    p = ss_primary(&a->ss);
+    if (text_equals_query(a->doc, ss_min(p), ss_max(p), a->search_query))
+        from = dir > 0 ? ss_max(p) : ss_min(p);
+    else
+    {
+        from = p->head;
+        if (dir > 0 && from < a->doc->q.text_len) from++;
+    }
+    if (!quill_find(a->doc, a->search_query, from, dir, &s, &e))
+        if (!quill_find(a->doc, a->search_query,
+                        dir > 0 ? 0u : a->doc->q.text_len, dir, &s, &e))
+        {
+            app_status(a, "No matches for \"%s\"", a->search_query);
+            return false;
+        }
+    if (e > a->doc->q.text_len) e = a->doc->q.text_len;
+    ss_single(&a->ss, e);
+    a->ss.c[0].anchor = s;
+    a->ss.primary = 0u;
+    ss_sync_doc(&a->ss, a->doc);
+    ensure_cursor_visible(a);
+    (void)ql;
+    return true;
+}
+
+static bool search_replace_one_panel(App* a)
+{
+    uint32_t s, e;
+    SelCursor* p;
+    if (!a->doc || !a->search_query[0])
+    {
+        app_status(a, "Search: type a query");
+        return false;
+    }
+    p = ss_primary(&a->ss);
+    s = ss_min(p);
+    e = ss_max(p);
+    if (!text_equals_query(a->doc, s, e, a->search_query))
+    {
+        if (!search_panel_find_next(a, a->search_dir)) return false;
+        p = ss_primary(&a->ss);
+        s = ss_min(p);
+        e = ss_max(p);
+    }
+    if (!doc_replace(a->doc, s, e - s, a->replace_query, a->replace_len, app_now_ms()))
+        return false;
+    ss_single(&a->ss, s + a->replace_len);
+    ss_sync_doc(&a->ss, a->doc);
+    ensure_cursor_visible(a);
+    note_edit(a);
+    search_count_refresh(a);
+    app_status(a, "Replaced 1 occurrence");
+    return true;
+}
+
+static bool search_replace_all_panel(App* a)
+{
+    uint32_t cap = 256u, n = 0u, end, first_start, rl;
+    SearchRange* arr = NULL;
+    if (!a->doc || !a->search_query[0])
+    {
+        app_status(a, "Search: type a query");
+        return false;
+    }
+    for (;;)
+    {
+        SearchRange* next = (SearchRange*)realloc(arr, (size_t)cap * sizeof *next);
+        if (!next)
+        {
+            free(arr);
+            app_status(a, "Out of memory");
+            return false;
+        }
+        arr = next;
+        n = quill_find_all(a->doc, a->search_query, 0u, a->doc->q.text_len, arr, cap);
+        if (n < cap) break;
+        if (cap >= (1u << 20)) break;
+        cap *= 2u;
+    }
+    if (n == 0u)
+    {
+        free(arr);
+        app_status(a, "No matches for \"%s\"", a->search_query);
+        return false;
+    }
+    first_start = arr[0].start;
+    rl = a->replace_len;
+    doc_begin_group(a->doc);
+    end = n;
+    while (end > 0u)
+    {
+        uint32_t first = end > QUILL_MAX_CURSORS ? end - QUILL_MAX_CURSORS : 0u;
+        uint32_t offs[QUILL_MAX_CURSORS], lens[QUILL_MAX_CURSORS], i;
+        for (i = first; i < end; ++i)
+        {
+            offs[i - first] = arr[i].start;
+            lens[i - first] = arr[i].end - arr[i].start;
+        }
+        if (!doc_replace_many(a->doc, offs, lens, end - first,
+                              a->replace_query, rl, app_now_ms()))
+        {
+            doc_end_group(a->doc);
+            free(arr);
+            app_status(a, "Replace failed");
+            return false;
+        }
+        end = first;
+    }
+    doc_end_group(a->doc);
+    free(arr);
+    ss_single(&a->ss, first_start + rl);
+    ss_sync_doc(&a->ss, a->doc);
+    ensure_cursor_visible(a);
+    note_edit(a);
+    search_count_refresh(a);
+    app_status(a, "Replaced %u occurrence%s", n, n == 1u ? "" : "s");
+    return true;
+}
+
+static void search_field_pop(char* buf, uint32_t* len)
+{
+    if (*len == 0u) return;
+    (*len)--;
+    while (*len > 0u && ((uint8_t)buf[*len] & 0xC0u) == 0x80u) (*len)--;
+    buf[*len] = 0;
+}
+
 static void search_key(App* a, int key, int mods)
 {
-    (void)mods;
+    bool ctrl = (mods & GLFW_MOD_CONTROL) != 0;
+    bool alt = (mods & GLFW_MOD_ALT) != 0;
+    char* field = a->search_focus == 0 ? a->search_query : a->replace_query;
+    uint32_t* flen = a->search_focus == 0 ? &a->search_len : &a->replace_len;
     if (key == GLFW_KEY_ESCAPE)
     {
+        if (a->search_query[0])
+            modal_search_set(&a->modal, a->search_query, a->search_dir);
         a->search_open = false;
+    }
+    else if (key == GLFW_KEY_TAB)
+    {
+        a->search_focus = a->search_focus == 0 ? 1 : 0;
     }
     else if (key == GLFW_KEY_ENTER || key == GLFW_KEY_KP_ENTER)
     {
-        a->search_open = false;
-        modal_search_set(&a->modal, a->search_query, a->search_dir);
-        modal_search_next(&a->modal, a->doc, &a->ss, a->search_dir);
-        ensure_cursor_visible(a);
+        if (ctrl || alt)
+            search_replace_all_panel(a);
+        else if (a->search_focus == 0)
+            search_panel_find_next(a, a->search_dir);
+        else
+            search_replace_one_panel(a);
     }
     else if (key == GLFW_KEY_BACKSPACE)
     {
-        if (a->search_len > 0u)
-        {
-            a->search_len--;
-            while (a->search_len > 0u && (a->search_query[a->search_len] & 0xC0) == 0x80)
-                a->search_len--;
-            a->search_query[a->search_len] = 0;
-        }
+        search_field_pop(field, flen);
+        if (a->search_focus == 0) search_count_refresh(a);
+    }
+    else if (ctrl && key == GLFW_KEY_U)
+    {
+        *flen = 0u;
+        field[0] = 0;
+        if (a->search_focus == 0) search_count_refresh(a);
     }
     a->redraw = true;
 }
@@ -12803,15 +11034,14 @@ static void search_key(App* a, int key, int mods)
 static void search_char(App* a, unsigned int cp)
 {
     char utf8[4];
-    uint32_t n = 0u;
-    if (cp < 0x80u) utf8[n++] = (char)cp;
-    else if (cp < 0x800u) { utf8[n++] = (char)(0xC0u | (cp >> 6)); utf8[n++] = (char)(0x80u | (cp & 63)); }
-    else if (cp < 0x10000u) { utf8[n++] = (char)(0xE0u | (cp >> 12)); utf8[n++] = (char)(0x80u | ((cp >> 6) & 63)); utf8[n++] = (char)(0x80u | (cp & 63)); }
-    else { utf8[n++] = (char)(0xF0u | (cp >> 18)); utf8[n++] = (char)(0x80u | ((cp >> 12) & 63)); utf8[n++] = (char)(0x80u | ((cp >> 6) & 63)); utf8[n++] = (char)(0x80u | (cp & 63)); }
-    if (a->search_len + n >= sizeof a->search_query) return;
-    memcpy(a->search_query + a->search_len, utf8, n);
-    a->search_len += n;
-    a->search_query[a->search_len] = 0;
+    uint32_t n = quill_utf8_encode(cp, utf8);
+    char* field = a->search_focus == 0 ? a->search_query : a->replace_query;
+    uint32_t* flen = a->search_focus == 0 ? &a->search_len : &a->replace_len;
+    if (*flen + n >= 256u) return;
+    memcpy(field + *flen, utf8, n);
+    *flen += n;
+    field[*flen] = 0;
+    if (a->search_focus == 0) search_count_refresh(a);
     a->redraw = true;
 }
 
@@ -13092,6 +11322,9 @@ static void app_on_key(App* a, int key, int scancode, int action, int mods)
             term_open(a);
             a->term_skip_char = true; /* don't type ':' into the new terminal */
             return;
+        case GLFW_KEY_H:
+            open_search_panel(a, 1, 1, a->modal.search);
+            return;
         default: break;
         }
     }
@@ -13118,15 +11351,21 @@ static void app_on_key(App* a, int key, int scancode, int action, int mods)
     if ((key >= GLFW_KEY_SPACE && key <= GLFW_KEY_GRAVE_ACCENT) || key == GLFW_KEY_UNKNOWN)
     {
         bool ctrl_chord = ctrl && !alt;
-        bool mc_chord = ctrl && alt && (key == GLFW_KEY_N || key == GLFW_KEY_P);
+        bool mc_chord = ctrl && alt && (key == GLFW_KEY_N || key == GLFW_KEY_P ||
+                                        key == GLFW_KEY_A || key == GLFW_KEY_C);
         if (!ctrl_chord && !mc_chord)
             return;
     }
 
-    if (modal_key(&a->modal, a->doc, &a->ss, key, mods, now))
     {
-        if (a->modal.request != QREQ_NONE) handle_request(a);
-        sync_after_edit(a);
+        uint32_t cursors_before = a->ss.count;
+        if (modal_key(&a->modal, a->doc, &a->ss, key, mods, now))
+        {
+            if (a->modal.request != QREQ_NONE) handle_request(a);
+            sync_after_edit(a);
+            if (a->ss.count != cursors_before)
+                app_status(a, "%u cursor%s", a->ss.count, a->ss.count == 1u ? "" : "s");
+        }
     }
 }
 
@@ -13171,10 +11410,13 @@ static void app_on_char(App* a, unsigned int cp)
     }
     else if (a->modal.mode != QMODE_INSERT)
     {
+        uint32_t cursors_before = a->ss.count;
         if (modal_printable(&a->modal, a->doc, &a->ss, cp, now))
         {
             if (a->modal.request != QREQ_NONE) handle_request(a);
             sync_after_edit(a);
+            if (a->ss.count != cursors_before)
+                app_status(a, "%u cursor%s", a->ss.count, a->ss.count == 1u ? "" : "s");
         }
     }
 }
@@ -13326,20 +11568,82 @@ static void size_callback(GLFWwindow* w, int width, int height)
     a->redraw = true;
 }
 
+static float ui_text_width(FontSystem* fs, const char* text, uint32_t len, uint32_t tab_width)
+{
+    const ShapedGlyph* sg = NULL;
+    uint32_t n = font_shape_line(fs, (const uint8_t*)text, len, tab_width, &sg);
+    return font_line_x_for_byte(sg, n, UINT32_MAX);
+}
+
 static void render_search_prompt(App* a)
 {
-    float fg[4], bg[4], accent[4];
-    float lh = font_line_height(a->fs);
-    float y = (float)a->params.height - lh * 2.0f - 16.0f;
-    char prompt[300];
-    quill_color_linear(QUILL_THEME.status_bg, bg);
-    quill_color_linear(QUILL_THEME.fg, fg);
+    float panel[4], border[4], dim[4], accent[4], focusbg[4];
+    float lh = font_line_height(a->fs), adv = font_advance(a->fs);
+    float pad = 10.0f, row_h = lh + 8.0f, status_h = lh + 16.0f;
+    float w = (float)a->params.width - 32.0f;
+    float h = row_h * 2.0f + pad * 2.0f;
+    float x, y, field_x;
+    char line[512];
+    char info[64];
+    const char* hint = "Enter: next/replace  Tab: field  Ctrl+Enter: all";
+    uint32_t len;
+    int row;
+    if (w > 820.0f) w = 820.0f;
+    if (w < 240.0f) w = 240.0f;
+    x = ((float)a->params.width - w) * 0.5f;
+    y = (float)a->params.height - status_h - h - 8.0f;
+    if (y < 8.0f) y = 8.0f;
+    quill_color_linear(QUILL_THEME.gutter_bg, panel);
+    quill_color_linear(QUILL_THEME.gutter_fg, border);
+    quill_color_linear(QUILL_THEME.gutter_fg, dim);
     quill_color_linear(QUILL_THEME.accent, accent);
-    bg[3] = 0.95f * a->cfg.editor_opacity;
-    frame_rect_rounded(a->dl, 8.0f, y, (float)a->params.width - 16.0f, lh + 16.0f, bg, 8.0f);
-    snprintf(prompt, sizeof prompt, "%s%s", a->search_dir > 0 ? "/" : "?", a->search_query);
-    frame_text(a->fs, a->dl, prompt, (uint32_t)strlen(prompt), 16.0f, y + 8.0f + font_baseline(a->fs), accent, (float)a->params.width - 16.0f);
-    (void)fg;
+    quill_color_linear(QUILL_THEME.selection, focusbg);
+    panel[3] = 1.0f;
+    border[3] = 0.75f;
+    focusbg[3] = 0.55f;
+    frame_rect_rounded(a->dl, x, y, w, h, panel, 8.0f);
+    frame_rect_rounded(a->dl, x + 10.0f, y + 1.0f, w - 20.0f, 2.0f, accent, 1.0f);
+    if (a->search_query[0])
+    {
+        if (a->search_match_capped)
+            snprintf(info, sizeof info, ">=1024 matches");
+        else
+            snprintf(info, sizeof info, "%u match%s", a->search_matches,
+                     a->search_matches == 1u ? "" : "es");
+    }
+    else
+        snprintf(info, sizeof info, "type to search");
+    field_x = x + pad + adv * 9.0f;
+    for (row = 0; row < 2; ++row)
+    {
+        bool focused = a->search_focus == row;
+        const char* label = row == 0 ? "Find" : "Replace";
+        const char* val = row == 0 ? a->search_query : a->replace_query;
+        const char* right = row == 0 ? info : hint;
+        float ry = y + pad + (float)row * row_h;
+        float right_w = ui_text_width(a->fs, right, (uint32_t)strlen(right), a->params.tab_width);
+        float right_x = x + w - pad - right_w;
+        float field_clip = right_x - 8.0f;
+        if (field_clip < field_x + 24.0f) field_clip = x + w - pad;
+        if (focused)
+            frame_rect_rounded(a->dl, x + pad * 0.5f, ry, w - pad, row_h, focusbg, 4.0f);
+        frame_text(a->fs, a->dl, label, (uint32_t)strlen(label),
+                   x + pad, ry + (row_h - lh) * 0.5f + font_baseline(a->fs),
+                   focused ? accent : dim, x + w - pad);
+        len = (uint32_t)snprintf(line, sizeof line, "%s%s", val, focused ? "|" : "");
+        if (len >= sizeof line) len = (uint32_t)sizeof line - 1u;
+        frame_text(a->fs, a->dl, line, len,
+                   field_x, ry + (row_h - lh) * 0.5f + font_baseline(a->fs),
+                   focused ? (const float[4]){1.0f,1.0f,1.0f,1.0f} : dim,
+                   field_clip);
+        if (right_x > field_x + 24.0f)
+            frame_text(a->fs, a->dl, right, (uint32_t)strlen(right),
+                       right_x, ry + (row_h - lh) * 0.5f + font_baseline(a->fs),
+                       row == 0 && a->search_query[0] && a->search_matches == 0u ? border : dim,
+                       x + w - pad);
+        if (focused)
+            frame_rect(a->dl, x + pad, ry + row_h - 2.0f, w - 2.0f * pad, 1.0f, accent);
+    }
 }
 
 /* Step the view toward its targets. Vertical uses the configured spring;
@@ -13440,7 +11744,12 @@ static void render_app(App* a)
     a->params.scroll_y_offset = (a->view_top - (float)a->params.top_line) * lh;
     a->params.selections = &a->ss;
     a->params.modal = &a->modal;
-    a->params.search_query = a->modal.search[0] ? a->modal.search : NULL;
+    a->params.search_query = a->search_open
+        ? (a->search_query[0] ? a->search_query : NULL)
+        : (a->modal.search[0] ? a->modal.search : NULL);
+    if (a->status_msg[0] && now >= a->status_msg_until)
+        a->status_msg[0] = 0;
+    a->params.status_message = a->status_msg[0] ? a->status_msg : NULL;
     a->params.now_ms = now;
     a->params.dt = dt;
     a->params.cursor_ms = a->cfg.reduced_motion ? 0u : a->cfg.cursor_ms;

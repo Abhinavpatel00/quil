@@ -1,6 +1,4 @@
-#include "picker.h"
-#include "buffers.h"
-#include "config.h"
+#include "quill.h"
 #include <assert.h>
 #include <GLFW/glfw3.h>
 #include <unistd.h>

@@ -17,8 +17,7 @@
  *   ip/ap   paragraph objects do not yet match vim's blank-line rules
  *   gu/gU/g~ are not replayed by '.'
  */
-#include "modal.h"
-#include "search.h"
+#include "quill.h"
 #include <assert.h>
 #include <GLFW/glfw3.h>
 
@@ -377,6 +376,23 @@ int main(void)
     text_is("X X foo\n");
     feed("u");
     text_is("foo foo foo\n");   /* the whole multicursor batch undoes at once */
+
+    setup("foo foo foo foo\n");
+    ctrl(GLFW_KEY_N);
+    ctrl(GLFW_KEY_N);
+    ctrl(GLFW_KEY_N);
+    CHECK(ss.count == 3u, "Ctrl-n adds a third occurrence");
+    ctrl(GLFW_KEY_N);
+    CHECK(ss.count == 4u, "Ctrl-n adds a fourth occurrence");
+    ctrl(GLFW_KEY_N);
+    CHECK(ss.count == 4u, "Ctrl-n stops when every occurrence is selected");
+
+    setup("foo foo foo\n");
+    ss_single(&ss, 8u);
+    CHECK(ss_add_prev(&ss, &d), "ss_add_prev adds the previous occurrence");
+    CHECK(ss.count == 2u, "ss_add_prev leaves two cursors");
+    CHECK(ss_min(&ss.c[0]) == 4u && ss_min(&ss.c[1]) == 8u,
+          "ss_add_prev selects the prior match and the word under cursor");
 
     setup("foo foo\n");
     ctrl(GLFW_KEY_N);

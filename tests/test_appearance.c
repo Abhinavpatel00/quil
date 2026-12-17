@@ -1,6 +1,4 @@
-#include "frame.h"
-#include "render_vk.h"
-#include "config.h"
+#include "quill.h"
 #include <assert.h>
 
 /* The renderer TU owns the stb_image_write implementation. */

@@ -9,7 +9,7 @@
  * tracking target_x with no spring, minimal horizontal scroll), which is what
  * keeps the feature at one branch per frame for anyone who never enables it. */
 #define main quill_main
-#include "../src/main.c"
+#include "../quill.c"
 #undef main
 
 #include <assert.h>

@@ -1,5 +1,4 @@
-#include "theme.h"
-#include "config.h"
+#include "quill.h"
 #include <assert.h>
 
 /* Values may carry inline comments, as in quill.conf.example.  The comment must

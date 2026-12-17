@@ -1,6 +1,4 @@
-#include "terminal.h"
-#include "font.h"
-#include "frame.h"
+#include "quill.h"
 #include <assert.h>
 #include <unistd.h>
 #include <stdlib.h>

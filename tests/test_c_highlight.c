@@ -1,8 +1,7 @@
 /* Semantic correctness regression for C highlighting. Asserts the effective
  * color of specific tokens, including the ALL_CAPS macro-use heuristic and
  * function/type/constant captures that previously mis-colored. */
-#include "document.h"
-#include "syntax.h"
+#include "quill.h"
 #include <assert.h>
 
 static const char* SAMPLE =

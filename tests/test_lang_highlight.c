@@ -3,8 +3,7 @@
  * API does not evaluate would capture EVERY identifier and mis-color the whole
  * language. Asserts variables stay variables, constants/types/functions land
  * correctly, in Rust, Python, JavaScript, and JSON. */
-#include "document.h"
-#include "syntax.h"
+#include "quill.h"
 #include <assert.h>
 
 typedef struct { const char* src; HighlightSpan sp[4096]; uint32_t n; } Ctx;

@@ -1,5 +1,4 @@
-#include "document.h"
-#include "syntax.h"
+#include "quill.h"
 #include <assert.h>
 
 static int compare_spans(const HighlightSpan* a, uint32_t na,

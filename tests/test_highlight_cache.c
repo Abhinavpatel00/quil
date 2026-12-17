@@ -1,7 +1,6 @@
 /* Highlight cache coherency: a warm hit must equal the cold result, and the
  * cache must invalidate on edit, scroll (range change), and reparse. */
-#include "document.h"
-#include "syntax.h"
+#include "quill.h"
 #include <assert.h>
 
 static int same(const HighlightSpan* a, uint32_t na, const HighlightSpan* b, uint32_t nb)

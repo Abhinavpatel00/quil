@@ -1,7 +1,9 @@
 /* Generated from third_party/<lang>/highlights.scm. Do not edit. */
-#include "syntax_queries.h"
+#ifndef QUILL_SYNTAX_QUERIES_H
+#define QUILL_SYNTAX_QUERIES_H
 
-const char quill_query_c[] =
+
+static const char quill_query_c[] =
 "; C highlights for Quill. Avoids #match\? predicates (the vendored Tree-sitter\n"
 "; C API does not evaluate them), so semantic captures are explicit.\n"
 "\n"
@@ -116,7 +118,7 @@ const char quill_query_c[] =
 "(comment) @comment\n"
 ;
 
-const char quill_query_json[] =
+static const char quill_query_json[] =
 "(pair\n"
 "  key: (_) @string.special.key)\n"
 "\n"
@@ -135,7 +137,7 @@ const char quill_query_json[] =
 "(comment) @comment\n"
 ;
 
-const char quill_query_rust[] =
+static const char quill_query_rust[] =
 "; Rust highlights for Quill. Predicate-free: the vendored Tree-sitter C API\n"
 "; does not evaluate #match\?/#eq\?, so a predicate-gated pattern would capture\n"
 "; EVERY identifier. Use explicit semantic captures instead; ALL_CAPS constants\n"
@@ -280,7 +282,7 @@ const char quill_query_rust[] =
 "\"'\" @operator\n"
 ;
 
-const char quill_query_python[] =
+static const char quill_query_python[] =
 "; Python highlights for Quill. Predicate-free: the vendored Tree-sitter C API\n"
 "; does not evaluate #match\?, so predicate-gated identifier patterns would\n"
 "; capture EVERY identifier. ALL_CAPS constants are handled by the highlighter's\n"
@@ -411,7 +413,7 @@ const char quill_query_python[] =
 "] @keyword\n"
 ;
 
-const char quill_query_javascript[] =
+static const char quill_query_javascript[] =
 "; JavaScript highlights for Quill. Predicate-free: the vendored Tree-sitter C\n"
 "; API does not evaluate #match\?/#eq\?/#is-not\?, so predicate-gated identifier\n"
 "; patterns would capture EVERY identifier (e.g. the #eq\? \"require\" pattern\n"
@@ -598,3 +600,5 @@ const char quill_query_javascript[] =
 "  \"yield\"\n"
 "] @keyword\n"
 ;
+
+#endif

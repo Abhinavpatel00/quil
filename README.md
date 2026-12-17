@@ -129,7 +129,8 @@ Quill starts in **Normal mode**. See `docs/MODAL.md` for the full keymap.
 | `v V Ctrl-v` | visual char / line / block |
 | `p P u Ctrl-r .` | put / undo / redo / repeat |
 | `/ ? n N * #` | search |
-| `Ctrl-n` | multicursor add-next |
+| `Ctrl-h` / `Space s r` | search & replace panel (`Tab` field, `Enter` next/replace, `Ctrl-Enter` all) |
+| `Ctrl-n` / `Ctrl-Shift-n` | multicursor add next / previous occurrence |
 | `Alt-click` | add cursor |
 | `Space f f` | file picker |
 | `Space f g` | live grep picker |

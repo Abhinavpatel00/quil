@@ -3,7 +3,7 @@
  * without needing a live GLFW window. Proves commands follow the layout char,
  * not the QWERTY physical key. */
 #define main quill_main
-#include "../src/main.c"
+#include "../quill.c"
 #undef main
 
 #include <assert.h>
@@ -417,6 +417,63 @@ int main(void)
     assert(A.bm.count == 1u);
     assert(A.doc != NULL);
     assert(A.doc->path[0] == 0);
+
+    /* 17. Search & replace panel: live match count, Tab between fields,
+     *     replace-all via Ctrl+Enter, and replace-one via Enter in Replace. */
+    reset();
+    {
+        const char* text = "foo bar foo baz foo\n";
+        doc_set_text(A.doc, text, (uint32_t)strlen(text));
+        ss_single(&A.ss, 0u);
+        ss_sync_doc(&A.ss, A.doc);
+        app_on_char(&A, '/');
+        assert(A.search_open);
+        app_on_char(&A, 'f');
+        app_on_char(&A, 'o');
+        app_on_char(&A, 'o');
+        assert(strcmp(A.search_query, "foo") == 0);
+        assert(A.search_matches == 3u);
+        app_on_key(&A, GLFW_KEY_TAB, 0, GLFW_PRESS, 0);
+        assert(A.search_focus == 1);
+        app_on_char(&A, 'q');
+        app_on_char(&A, 'u');
+        app_on_char(&A, 'x');
+        assert(strcmp(A.replace_query, "qux") == 0);
+        app_on_key(&A, GLFW_KEY_ENTER, 0, GLFW_PRESS, GLFW_MOD_CONTROL);
+        {
+            char buf[64];
+            uint32_t n = mu_quill_text(&A.doc->q, 0u, A.doc->q.text_len, buf);
+            buf[n] = 0;
+            assert(strcmp(buf, "qux bar qux baz qux\n") == 0);
+        }
+        assert(A.search_matches == 0u);
+        app_on_key(&A, GLFW_KEY_ESCAPE, 0, GLFW_PRESS, 0);
+        assert(!A.search_open);
+
+        /* replace one match, then Enter again finds+replaces the next one */
+        doc_set_text(A.doc, text, (uint32_t)strlen(text));
+        ss_single(&A.ss, 0u);
+        ss_sync_doc(&A.ss, A.doc);
+        app_on_char(&A, '/');
+        app_on_char(&A, 'b');
+        app_on_char(&A, 'a');
+        app_on_char(&A, 'r');
+        app_on_key(&A, GLFW_KEY_TAB, 0, GLFW_PRESS, 0);
+        app_on_char(&A, 'B');
+        app_on_char(&A, 'A');
+        app_on_char(&A, 'R');
+        app_on_key(&A, GLFW_KEY_ENTER, 0, GLFW_PRESS, 0);
+        {
+            char buf[64];
+            uint32_t n = mu_quill_text(&A.doc->q, 0u, A.doc->q.text_len, buf);
+            buf[n] = 0;
+            assert(strcmp(buf, "foo BAR foo baz foo\n") == 0);
+        }
+        assert(A.search_open); /* panel stays open for further replacements */
+        app_on_key(&A, GLFW_KEY_ESCAPE, 0, GLFW_PRESS, 0);
+        assert(!A.search_open);
+        (void)0;
+    }
 
     if (A.picker) { picker_destroy(A.picker); MU_FREE(A.picker); A.picker = NULL; }
     bm_destroy(&A.bm);
